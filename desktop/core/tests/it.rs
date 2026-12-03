@@ -221,6 +221,43 @@ async fn transfer_is_declined_when_user_rejects() {
     assert_eq!(summary.files.len(), 4);
 }
 
+/// Kullanıcı gönderimi iptal ederse akış kesilir; karşı taraftan da aktarım silinir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_transfer_leaves_no_file() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let peer_b = pair(&a, &b).await;
+    let client = Client::pinned(&peer_b, localhost(), b.port).unwrap();
+
+    let src = a._tmp.path().join("src");
+    let paths = write_files(&src).await;
+    let files: Vec<OutgoingFile> = paths.iter().map(|p| OutgoingFile::new(p)).collect();
+    let cancel = CancelFlag::default();
+    let flag = cancel.clone();
+    let err = client
+        .send_files_cancellable(&files, cancel, move |p| {
+            // İlk dosya okunur okunmaz iptal edilir; sonraki dosyaya geçilmez.
+            if p.file_index == 0 && p.file_sent > 0 {
+                flag.cancel();
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<Cancelled>().is_some(), "iptal hatası gelmeli: {err:#}");
+    assert!(b.ui.received.lock().unwrap().is_empty(), "tamamlanma bildirimi gelmemeli");
+    assert!(
+        b.core.transfers.lock().unwrap().is_empty(),
+        "aktarım karşı tarafta kapanmalı"
+    );
+    let mut left = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&b.downloads).await {
+        while let Some(e) = rd.next_entry().await.unwrap() {
+            left.push(e.file_name().to_string_lossy().to_string());
+        }
+    }
+    assert!(left.is_empty(), "iptal edilen dosyalar karşı tarafta kalmamalı: {left:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrong_certificate_fingerprint_is_rejected() {
     let a = start_node("a", false).await;
@@ -272,6 +309,7 @@ async fn peers_persist_and_can_be_removed() {
             fingerprint: "ab".into(),
             secret: "s".into(),
             paired_at: 1,
+            alias: None,
         })
         .unwrap();
     assert_eq!(store.by_secret("s").unwrap().id, "p1");

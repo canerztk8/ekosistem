@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,84 +16,116 @@
           <div class="sub" id="me">…</div>
         </div>
       </div>
-      <button id="open-folder" class="ghost">Alınan dosyalar</button>
+      <button id="open-folder" class="ghost" data-i18n="openFolder">Received files</button>
     </header>
 
     <nav class="tabs">
-      <button data-tab="send" class="tab active">Gönder</button>
-      <button data-tab="devices" class="tab">Cihazlar</button>
-      <button data-tab="settings" class="tab">Ayarlar</button>
+      <button data-tab="send" class="tab active" data-i18n="tabSend">Send</button>
+      <button data-tab="devices" class="tab" data-i18n="tabDevices">Devices</button>
+      <button data-tab="settings" class="tab" data-i18n="tabSettings">Settings</button>
     </nav>
 
     <main>
+      <!-- Gönderim durumu: hangi sekme açık olursa olsun üstte görünür. -->
+      <div id="progress" class="progress hidden">
+        <div class="progress-head">
+          <span id="progress-title"></span>
+          <span id="progress-pct" class="pct"></span>
+        </div>
+        <div class="bar"><div id="progress-fill"></div></div>
+        <div class="progress-foot">
+          <span id="progress-detail" class="muted"></span>
+          <span id="progress-actions"></span>
+        </div>
+      </div>
+
       <div id="fw-banner" class="banner hidden">
         <div class="banner-text">
-          <strong>Telefon bu bilgisayarı göremeyebilir.</strong>
-          Windows Güvenlik Duvarı'ndan bu uygulamaya izin verilmedi.
+          <strong data-i18n="fwTitle">The phone may not be able to see this computer.</strong>
+          <span data-i18n="fwText">Windows Firewall has not been given permission for this app.</span>
           <span id="fw-detail" class="muted"></span>
         </div>
-        <button id="fw-fix" class="primary" type="button">İzin ver</button>
+        <button id="fw-fix" class="primary" type="button" data-i18n="fwFix">Allow</button>
       </div>
+
+      <!-- Yeni sürüm bildirimi: güncelleme kontrolünde sürüm bulunca görünür. -->
+      <div id="update-notice" class="progress hidden">
+        <div class="progress-head">
+          <span id="update-notice-text"></span>
+        </div>
+        <div class="bar hidden" id="update-bar"><div id="update-fill"></div></div>
+        <div class="progress-foot">
+          <span class="muted" id="update-notes"></span>
+          <span class="progress-actions">
+            <button type="button" id="update-install" class="primary" data-i18n="installUpdate">Install update</button>
+            <button type="button" id="update-later" class="ghost" data-i18n="later">Later</button>
+          </span>
+        </div>
+      </div>
+
       <section id="tab-send" class="panel active">
         <div id="drop" class="drop">
           <div class="drop-icon">⇄</div>
-          <div>Dosyaları buraya sürükleyin</div>
-          <div class="drop-actions"><span>ya da</span> <button id="pick" class="primary">Dosya seç</button></div>
+          <div data-i18n="dropHint">Drag files here</div>
+          <div class="drop-actions"><span data-i18n="or">or</span> <button id="pick" class="primary" data-i18n="pickFiles">Choose files</button></div>
         </div>
         <div id="selected" class="selected hidden">
           <div class="selected-head">
             <span id="selected-count"></span>
-            <button id="clear" class="ghost" type="button">Temizle</button>
+            <button id="clear" class="ghost" type="button" data-i18n="clear">Clear</button>
           </div>
           <ul id="selected-list"></ul>
         </div>
-        <h2>Gönderilecek cihaz</h2>
+        <h2 data-i18n="sendTo">Send to</h2>
         <div id="send-devices" class="devices"></div>
-        <p class="hint">Karşı cihazda Ekosistem uygulamasının açık ve iki cihazın aynı Wi-Fi'te olması gerekir.</p>
+        <p class="hint" data-i18n="sendHint">The Ekosistem app must be open on the other device and both devices must be on the same Wi-Fi.</p>
       </section>
 
       <section id="tab-devices" class="panel">
-        <h2>Cihazlar</h2>
+        <h2 data-i18n="tabDevices">Devices</h2>
         <div id="device-list" class="devices"></div>
-        <p class="hint">Bir cihaz görünmüyorsa karşı cihazda uygulamayı açın; cihaz birkaç saniye içinde listelenir.</p>
-        <h3>IP adresiyle cihaz ekle</h3>
-        <p class="hint">Keşif çalışmazsa telefon uygulamasında gösterilen adresi elle girebilirsiniz.</p>
+        <p class="hint" data-i18n="devicesHint">If a device is missing, open the app on it; it appears in the list within a few seconds.</p>
+        <h3 data-i18n="addByIpTitle">Add a device by IP address</h3>
+        <p class="hint" data-i18n="addByIpHint">If discovery does not work, enter the address shown in the phone app.</p>
         <form id="static-form" class="row">
           <input id="static-input" placeholder="192.168.1.20:43110" autocomplete="off" required>
-          <button class="primary" type="submit">Ekle</button>
+          <button class="primary" type="submit" data-i18n="add">Add</button>
         </form>
         <ul id="static-list" class="chips"></ul>
       </section>
 
       <section id="tab-settings" class="panel">
         <form id="settings-form" class="form">
-          <label>Bu cihazın adı
+          <label><span data-i18n="thisDeviceName">This device's name</span>
             <input id="s-name" maxlength="32" autocomplete="off">
           </label>
-          <label>İndirilen dosyaların klasörü
+          <label><span data-i18n="language">Language</span>
+            <select id="s-lang">
+              <option value="en">English</option>
+              <option value="tr">Türkçe</option>
+            </select>
+          </label>
+          <label><span data-i18n="downloadFolder">Folder for received files</span>
             <div class="row">
               <input id="s-dir" readonly>
-              <button type="button" id="s-dir-pick" class="ghost">Klasör seç</button>
+              <button type="button" id="s-dir-pick" class="ghost" data-i18n="chooseFolder">Choose folder</button>
             </div>
           </label>
-          <label class="check"><input type="checkbox" id="s-autostart"> Oturum açılışında başlat</label>
-          <label class="check"><input type="checkbox" id="s-ask"> Her aktarım öncesi onay iste</label>
+          <label class="check"><input type="checkbox" id="s-autostart"> <span data-i18n="autostart">Start at login</span></label>
+          <label class="check"><input type="checkbox" id="s-ask"> <span data-i18n="askBeforeAccept">Ask before every transfer</span></label>
           <div class="row">
-            <button class="primary" type="submit">Kaydet</button>
+            <button class="primary" type="submit" data-i18n="save">Save</button>
             <span id="s-status" class="status"></span>
           </div>
         </form>
-        <p class="hint small">Veri klasörü: <code id="s-datadir"></code><br>Sürüm <span id="s-version"></span></p>
+        <p class="hint small"><span data-i18n="dataFolder">Data folder</span>: <code id="s-datadir"></code><br><span data-i18n="version">Version</span> <span id="s-version"></span></p>
+        <div class="row">
+          <button type="button" id="s-update-check" class="ghost" data-i18n="checkUpdates">Check for updates</button>
+          <span id="s-update-status" class="status"></span>
+        </div>
       </section>
     </main>
 
-    <div id="progress" class="progress hidden">
-      <div class="progress-head">
-        <span id="progress-title"></span>
-        <span id="progress-pct"></span>
-      </div>
-      <div class="bar"><div id="progress-fill"></div></div>
-    </div>
     <div id="toast" class="toast hidden"></div>
   </div>
 
@@ -103,8 +135,8 @@
       <p id="modal-text"></p>
       <input id="modal-input" class="pin" inputmode="numeric" maxlength="6" autocomplete="off">
       <div class="row">
-        <button id="modal-ok" class="primary">Tamam</button>
-        <button id="modal-cancel" class="ghost">Vazgeç</button>
+        <button id="modal-ok" class="primary">OK</button>
+        <button id="modal-cancel" class="ghost">Cancel</button>
       </div>
       <div id="modal-error" class="error"></div>
     </div>

@@ -327,13 +327,13 @@ async fn pair_start(
 
 fn validate_peer_fields(id: &str, name: &str, platform: &str) -> Result<(), ApiError> {
     if id.trim().is_empty() || id.len() > 64 {
-        return Err(ApiError::BadRequest("geçersiz id".into()));
+        return Err(ApiError::BadRequest("invalid id".into()));
     }
     if name.trim().is_empty() || name.chars().count() > 32 {
-        return Err(ApiError::BadRequest("geçersiz ad".into()));
+        return Err(ApiError::BadRequest("invalid name".into()));
     }
     if platform.trim().is_empty() || platform.len() > 16 {
-        return Err(ApiError::BadRequest("geçersiz platform".into()));
+        return Err(ApiError::BadRequest("invalid platform".into()));
     }
     Ok(())
 }
@@ -371,6 +371,7 @@ async fn pair(
         fingerprint: req.cert_fp.trim().to_lowercase(),
         secret: secret.clone(),
         paired_at: crate::util::now_millis(),
+        alias: None,
     };
     core.peers.add(peer.clone())?;
     core.ui.on_paired(&peer);
@@ -410,18 +411,18 @@ async fn prepare(
     Json(req): Json<PrepareRequest>,
 ) -> Result<Json<PrepareResponse>, ApiError> {
     if req.files.is_empty() || req.files.len() > MAX_FILES_PER_TRANSFER {
-        return Err(ApiError::BadRequest("dosya sayısı geçersiz".into()));
+        return Err(ApiError::BadRequest("invalid file count".into()));
     }
     for f in &req.files {
         if f.id.trim().is_empty() || f.id.len() > 128 || f.name.trim().is_empty() {
-            return Err(ApiError::BadRequest("dosya bilgisi geçersiz".into()));
+            return Err(ApiError::BadRequest("invalid file info".into()));
         }
     }
     let ask = core.settings.get().ask_before_accept;
     let accepted = if ask {
         match tokio::time::timeout(
             ACCEPT_TIMEOUT,
-            core.ui.ask_accept(&peer.name, &req.files),
+            core.ui.ask_accept(peer.display_name(), &req.files),
         )
         .await
         {
@@ -512,7 +513,7 @@ async fn done(
         .iter()
         .filter_map(|f| t.received.get(&f.id).cloned())
         .collect();
-    core.ui.on_received(&peer.name, &files);
+    core.ui.on_received(peer.display_name(), &files);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -540,8 +541,8 @@ async fn clipboard(
     Json(req): Json<ClipboardRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if req.text.chars().count() > 100_000 {
-        return Err(ApiError::BadRequest("metin çok uzun".into()));
+        return Err(ApiError::BadRequest("text is too long".into()));
     }
-    core.ui.on_clipboard(&peer.name, &req.text);
+    core.ui.on_clipboard(peer.display_name(), &req.text);
     Ok(Json(json!({ "ok": true })))
 }

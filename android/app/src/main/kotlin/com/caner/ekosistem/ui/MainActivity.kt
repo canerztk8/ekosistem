@@ -1,17 +1,21 @@
 package com.caner.ekosistem.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -24,13 +28,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -42,29 +55,38 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.Container
 import com.caner.ekosistem.EkosistemApp
 import com.caner.ekosistem.Incoming
+import com.caner.ekosistem.R
 import com.caner.ekosistem.ReceiverState
 import com.caner.ekosistem.ReceivedItem
 import com.caner.ekosistem.core.Device
 import com.caner.ekosistem.core.Discovery
+import com.caner.ekosistem.core.MediaStoreSink
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Ana ekran. Alıcı sunucusu yalnızca bu ekran görünürken çalışır (kullanıcı tercihi:
  * telefon arka planda sürekli dinlemez); ekran kapanınca 15 saniye içinde tamamen durur.
+ * Dosya alınırken ekran açık tutulur ve alıcı aktarım bitene dek kapatılmaz.
  */
 class MainActivity : ComponentActivity() {
     private val container get() = (application as EkosistemApp).container
@@ -73,10 +95,14 @@ class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocale.wrap(newBase))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { EkosistemTheme { MainScreen(container) } }
+        setContent { EkosistemTheme { MainScreen(container) { recreate() } } }
     }
 
     override fun onStart() {
@@ -91,9 +117,12 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         discovery?.stop()
         discovery = null
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Ekran dönme gibi kısa aralar için alıcıyı 15 saniye açık tut; sonra tamamen kapat.
+        // Dosya alınıyorsa aktarımın bitmesi beklenir (yarım kalmasın).
         stopJob = lifecycleScope.launch {
             delay(15_000)
+            withTimeoutOrNull(RECEIVE_WAIT_MS) { container.incoming.first { it == null } }
             container.stopReceiver()
             container.clearDevices()
         }
@@ -121,11 +150,16 @@ class MainActivity : ComponentActivity() {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
+
+    private companion object {
+        /** Dosya alınırken ekran kapalı olsa bile alıcının en fazla bu kadar açık kalması. */
+        const val RECEIVE_WAIT_MS = 6 * 60 * 60 * 1000L
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(container: Container) {
+fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
     val receiver by container.receiver.collectAsStateWithLifecycle()
     val incoming by container.incoming.collectAsStateWithLifecycle()
     val pairRequest by container.pairRequest.collectAsStateWithLifecycle()
@@ -134,10 +168,59 @@ fun MainScreen(container: Container) {
     val received by container.received.collectAsStateWithLifecycle()
     val peersVersion by container.peersVersion.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var editingName by remember { mutableStateOf(false) }
+    var choosingLanguage by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
     var pairing by remember { mutableStateOf<Device?>(null) }
+    var renaming by remember { mutableStateOf<Device?>(null) }
+    var deleting by remember { mutableStateOf<ReceivedItem?>(null) }
     var addingAddress by remember { mutableStateOf(false) }
+    var update by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
+    var autoUpdate by remember { mutableStateOf(container.autoUpdateCheck()) }
+
+    /** En son sürümü GitHub'dan sorar; elle istendiyse sonuç her durumda gösterilir. */
+    fun checkForUpdate(manual: Boolean) {
+        scope.launch {
+            if (manual) update = UpdateState.Checking
+            try {
+                val release = fetchNewerRelease(context)
+                if (release != null) {
+                    update = UpdateState.Available(release)
+                } else if (manual) {
+                    update = UpdateState.Idle
+                    snackbar.showSnackbar(context.getString(R.string.update_none))
+                }
+            } catch (e: Exception) {
+                // Otomatik kontrol sessiz kalır (internet olmayabilir); elle kontrol hatayı gösterir.
+                if (manual) {
+                    update = UpdateState.Failed(AppLocale.localized(context).getString(R.string.update_failed_network))
+                }
+            }
+        }
+    }
+
+    // Açılışta günde bir kez güncelleme kontrolü; yeni sürüm varsa kullanıcıya sorulur.
+    LaunchedEffect(Unit) {
+        val due = System.currentTimeMillis() - container.lastUpdateCheck() > 24 * 60 * 60 * 1000L
+        if (autoUpdate && due) {
+            container.setUpdateCheckedNow()
+            try {
+                val release = fetchNewerRelease(context) ?: return@LaunchedEffect
+                val result = snackbar.showSnackbar(
+                    context.getString(R.string.update_available, release.version),
+                    actionLabel = context.getString(R.string.update_install),
+                    duration = androidx.compose.material3.SnackbarDuration.Long,
+                )
+                if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                    update = UpdateState.Available(release)
+                }
+            } catch (e: Exception) {
+                // İnternet yoksa hiçbir şey gösterilmez.
+            }
+        }
+    }
 
     LaunchedEffect(message) {
         message?.let {
@@ -146,14 +229,47 @@ fun MainScreen(container: Container) {
         }
     }
     LaunchedEffect(peersVersion) { probeStaticAddresses(container) }
+    // Dosya alınırken ekranın kapanması (ve 15 saniye sonra alıcının durması) engellenir.
+    LaunchedEffect(incoming) {
+        val window = (context as? Activity)?.window ?: return@LaunchedEffect
+        if (incoming != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Ekosistem") },
+                title = { Text(stringResource(R.string.app_name)) },
                 actions = {
-                    TextButton(onClick = { addingAddress = true }) { Text("IP ekle") }
-                    TextButton(onClick = { editingName = true }) { Text(container.deviceName()) }
+                    TextButton(onClick = { addingAddress = true }) { Text(stringResource(R.string.add_ip)) }
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more))
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.language)) },
+                            onClick = { menuOpen = false; choosingLanguage = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.device_name_title)) },
+                            onClick = { menuOpen = false; editingName = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.update_check)) },
+                            onClick = { menuOpen = false; checkForUpdate(manual = true) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.update_auto)) },
+                            trailingIcon = { Checkbox(checked = autoUpdate, onCheckedChange = null) },
+                            onClick = {
+                                autoUpdate = !autoUpdate
+                                container.setAutoUpdateCheck(autoUpdate)
+                            },
+                        )
+                    }
                 },
             )
         },
@@ -165,11 +281,11 @@ fun MainScreen(container: Container) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { ReceiverCard(receiver, incoming) }
-            item { SectionTitle("Cihazlar") }
+            item { SectionTitle(stringResource(R.string.section_devices)) }
             if (devices.isEmpty()) {
                 item {
                     Text(
-                        "Ağda cihaz aranıyor… Bilgisayarda Ekosistem penceresini açık tutun.",
+                        stringResource(R.string.searching_devices),
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -178,20 +294,26 @@ fun MainScreen(container: Container) {
                 DeviceRow(
                     device = device,
                     onPair = { pairing = device },
+                    onRename = { renaming = device },
                     onUnpair = { container.peers.get(device.id)?.let { container.unpair(it) } },
                 )
             }
-            item { SectionTitle("Bu oturumda alınanlar") }
+            item { SectionTitle(stringResource(R.string.section_received)) }
             if (received.isEmpty()) {
-                item { Text("Henüz dosya alınmadı.", style = MaterialTheme.typography.bodySmall) }
+                item { Text(stringResource(R.string.no_received), style = MaterialTheme.typography.bodySmall) }
             }
             items(received, key = { it.file.location + it.file.name }) { item ->
-                ReceivedRow(item) { openUri(context, item.file.location) }
+                ReceivedRow(
+                    item = item,
+                    onOpen = { openUri(context, item.file.location) },
+                    onShare = { shareUri(context, item) },
+                    onDelete = { deleting = item },
+                )
             }
             item {
                 HorizontalDivider()
                 Text(
-                    "Göndermek için: herhangi bir uygulamada Paylaş → Ekosistem'ı seçin.",
+                    stringResource(R.string.share_hint),
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -204,8 +326,32 @@ fun MainScreen(container: Container) {
     if (editingName) {
         NameDialog(container) { editingName = false }
     }
+    if (choosingLanguage) {
+        LanguageDialog(container, onDismiss = { choosingLanguage = false }, onPicked = {
+            choosingLanguage = false
+            onLanguageChanged()
+        })
+    }
     if (addingAddress) {
         AddAddressDialog(container) { addingAddress = false }
+    }
+    renaming?.let { device -> RenameDialog(container, device) { renaming = null } }
+    deleting?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text(stringResource(R.string.delete)) },
+            text = { Text(stringResource(R.string.delete_confirm, item.file.name)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val target = item
+                        deleting = null
+                        scope.launch(Dispatchers.IO) { container.deleteReceived(target) }
+                    },
+                ) { Text(stringResource(R.string.delete)) }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.cancel)) } },
+        )
     }
     pairing?.let { device ->
         PairDialog(
@@ -219,6 +365,9 @@ fun MainScreen(container: Container) {
         )
     }
     pairRequest?.let { PairCodeDialog(it) { container.dismissPairRequest() } }
+    if (update != UpdateState.Idle) {
+        UpdateDialog(update) { update = UpdateState.Idle }
+    }
 }
 
 @Composable
@@ -232,44 +381,49 @@ private fun ReceiverCard(receiver: ReceiverState, incoming: Incoming?) {
         Column(Modifier.padding(16.dp)) {
             val on = receiver is ReceiverState.On
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (on) "Alıcı açık" else "Alıcı kapalı", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    stringResource(if (on) R.string.receiver_on else R.string.receiver_off),
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 Spacer(Modifier.width(8.dp))
-                Text(if (on) "●" else "○", color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+                Text(
+                    if (on) "●" else "○",
+                    color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                )
             }
             Spacer(Modifier.height(4.dp))
             if (on) {
                 Text(
-                    "Bu ekran açıkken bilgisayardan dosya alabilirsiniz. Bilgisayarda Ekosistem penceresini açıp bu telefonu seçin.",
+                    stringResource(R.string.receiver_on_hint),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 localEndpoints((receiver as ReceiverState.On).port).forEach {
                     Text(it, style = MaterialTheme.typography.labelLarge)
                 }
             } else {
-                Text("Ekran kapandığında telefon dinlemez; pil tüketimi sıfıra iner.", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.receiver_off_hint), style = MaterialTheme.typography.bodySmall)
             }
             incoming?.let {
                 Spacer(Modifier.height(8.dp))
                 Text("${it.peerName}: ${it.fileName}", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                LinearProgressIndicator(
-                    progress = { if (it.size > 0) (it.received.toFloat() / it.size).coerceIn(0f, 1f) else 0f },
-                    modifier = Modifier.fillMaxWidth(),
+                val fraction = if (it.size > 0) (it.received.toFloat() / it.size).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                Text(
+                    stringResource(
+                        R.string.file_progress,
+                        (fraction * 100).toInt(),
+                        formatBytes(it.received),
+                        formatBytes(it.size),
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
                 )
-                Text("${formatBytes(it.received)} / ${formatBytes(it.size)}", style = MaterialTheme.typography.bodySmall)
             }
         }
     }
 }
 
-fun platformLabel(platform: String): String = when (platform.lowercase()) {
-    "windows", "linux", "macos", "darwin" -> "Bilgisayar"
-    "android", "ios" -> "Telefon"
-    "" -> "Cihaz"
-    else -> platform
-}
-
 @Composable
-private fun DeviceRow(device: Device, onPair: () -> Unit, onUnpair: () -> Unit) {
+private fun DeviceRow(device: Device, onPair: () -> Unit, onRename: () -> Unit, onUnpair: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -280,34 +434,62 @@ private fun DeviceRow(device: Device, onPair: () -> Unit, onUnpair: () -> Unit) 
                 )
             }
             if (device.paired) {
-                TextButton(onClick = onUnpair) { Text("Eşleşmeyi kaldır") }
+                TextButton(onClick = onRename) { Text(stringResource(R.string.rename)) }
+                TextButton(onClick = onUnpair) { Text(stringResource(R.string.unpair)) }
             } else {
-                Button(onClick = onPair) { Text("Eşleştir") }
+                Button(onClick = onPair) { Text(stringResource(R.string.pair)) }
             }
         }
     }
 }
 
+/** Alınan dosya: ad, kimden/ne zaman, kaydedildiği klasör ve Aç / Paylaş / Sil düğmeleri. */
 @Composable
-private fun ReceivedRow(item: ReceivedItem, onOpen: () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(item.file.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${item.peerName} · ${formatBytes(item.file.size)}", style = MaterialTheme.typography.bodySmall)
+private fun ReceivedRow(item: ReceivedItem, onOpen: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth()) {
+        Text(item.file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            "${item.peerName} · ${formatBytes(item.file.size)} · " +
+                stringResource(R.string.received_at, formatReceivedAt(context, item.receivedAt)),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            stringResource(R.string.saved_to, MediaStoreSink.relativePath(item.file.mime)),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.outline,
+        )
+        Row {
+            TextButton(onClick = onOpen) { Text(stringResource(R.string.open)) }
+            TextButton(onClick = onShare) { Text(stringResource(R.string.share)) }
+            TextButton(onClick = onDelete) { Text(stringResource(R.string.delete)) }
         }
-        TextButton(onClick = onOpen) { Text("Aç") }
     }
+}
+
+/** Alınma saatini telefonun diline ve 12/24 saat tercihine göre biçimler; bugün değilse tarihi de ekler. */
+fun formatReceivedAt(context: Context, at: Long): String {
+    val now = java.util.Calendar.getInstance()
+    val then = java.util.Calendar.getInstance().apply { timeInMillis = at }
+    val sameDay = now.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
+        now.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
+    val flags = android.text.format.DateUtils.FORMAT_SHOW_TIME or
+        android.text.format.DateUtils.FORMAT_ABBREV_ALL or
+        if (sameDay) 0 else android.text.format.DateUtils.FORMAT_SHOW_DATE
+    return android.text.format.DateUtils.formatDateTime(context, at, flags)
 }
 
 @Composable
 private fun StaticAddressesRow(container: Container) {
     val addresses = container.staticAddresses()
     Column {
-        Text("Elle eklenen adresler", style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.manually_added), style = MaterialTheme.typography.titleSmall)
         addresses.forEach { address ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(address, Modifier.weight(1f))
-                TextButton(onClick = { container.removeStaticAddress(address) }) { Text("Kaldır") }
+                TextButton(onClick = { container.removeStaticAddress(address) }) {
+                    Text(stringResource(R.string.remove))
+                }
             }
         }
     }
@@ -316,20 +498,86 @@ private fun StaticAddressesRow(container: Container) {
 @Composable
 private fun NameDialog(container: Container, onDismiss: () -> Unit) {
     var value by remember { mutableStateOf(container.deviceName()) }
-    androidx.compose.material3.AlertDialog(
+    AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Cihaz adı") },
+        title = { Text(stringResource(R.string.device_name_title)) },
         text = {
-            OutlinedTextField(value = value, onValueChange = { value = it.take(32) }, singleLine = true, label = { Text("Ad") })
+            OutlinedTextField(
+                value = value,
+                onValueChange = { value = it.take(32) },
+                singleLine = true,
+                label = { Text(stringResource(R.string.name)) },
+            )
         },
         confirmButton = {
-            TextButton(onClick = { container.setDeviceName(value); onDismiss() }, enabled = value.isNotBlank()) { Text("Kaydet") }
+            TextButton(onClick = { container.setDeviceName(value); onDismiss() }, enabled = value.isNotBlank()) {
+                Text(stringResource(R.string.save))
+            }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("İptal") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
 
-private fun openUri(context: android.content.Context, location: String) {
+/** Eşleşmiş cihaza kullanıcı adı verir; boş bırakılırsa cihazın kendi adı kullanılır. */
+@Composable
+private fun RenameDialog(container: Container, device: Device, onDismiss: () -> Unit) {
+    val peer = container.peers.get(device.id)
+    var value by remember { mutableStateOf(peer?.displayName ?: device.name) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.rename_title)) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it.take(32) },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.name)) },
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(stringResource(R.string.rename_hint), style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { container.renamePeer(device.id, value.trim().ifBlank { null }); onDismiss() }) {
+                Text(stringResource(R.string.save))
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+@Composable
+private fun LanguageDialog(container: Container, onDismiss: () -> Unit, onPicked: () -> Unit) {
+    val current = container.language()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.language)) },
+        text = {
+            Column {
+                AppLocale.options.forEach { option ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                container.setLanguage(option)
+                                onPicked()
+                            }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = option == current, onClick = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(AppLocale.label(option) ?: stringResource(R.string.language_system))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+private fun openUri(context: Context, location: String) {
     try {
         val uri = Uri.parse(location)
         context.startActivity(
@@ -337,6 +585,23 @@ private fun openUri(context: android.content.Context, location: String) {
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
         )
     } catch (e: ActivityNotFoundException) {
-        (context.applicationContext as EkosistemApp).container.showMessage("Bu dosyayı açan uygulama yok")
+        (context.applicationContext as EkosistemApp).container.showMessage(
+            AppLocale.localized(context).getString(R.string.no_app_to_open),
+        )
+    }
+}
+
+/** Alınan dosyayı sistem paylaşım menüsüyle başka bir uygulamaya/kişiye yollar. */
+private fun shareUri(context: Context, item: ReceivedItem) {
+    val send = Intent(Intent.ACTION_SEND)
+        .setType(item.file.mime)
+        .putExtra(Intent.EXTRA_STREAM, Uri.parse(item.file.location))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    try {
+        context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (e: ActivityNotFoundException) {
+        (context.applicationContext as EkosistemApp).container.showMessage(
+            AppLocale.localized(context).getString(R.string.no_app_to_open),
+        )
     }
 }

@@ -30,7 +30,7 @@ object Util {
     /** Karşı taraftan gelen adı dosya adı olarak güvenli hale getirir. */
     fun sanitizeFileName(name: String): String {
         val cleaned = name.replace(BAD_CHARS, "_").trim().trim('.', ' ')
-        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "dosya" else cleaned.take(200)
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file" else cleaned.take(200)
     }
 
     fun nowMillis(): Long = System.currentTimeMillis()

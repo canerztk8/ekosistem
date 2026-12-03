@@ -1,4 +1,6 @@
-// Ekosistem ana penceresi. Tauri API'si window.__TAURI__ üzerinden (withGlobalTauri) kullanılır.
+// Ekosistem main window. The Tauri API is used through window.__TAURI__ (withGlobalTauri).
+// UI strings: English by default, Turkish as an option (see STRINGS). The choice is stored
+// in the app settings and also drives the tray menu and the notification band.
 
 const $ = (id) => document.getElementById(id);
 let tauri = null;
@@ -6,6 +8,95 @@ let devices = [];
 let selected = [];
 let sending = false;
 let refreshTimer = null;
+let lang = 'en';
+
+const STRINGS = {
+  en: {
+    openFolder: 'Received files', tabSend: 'Send', tabDevices: 'Devices', tabSettings: 'Settings',
+    fwTitle: 'The phone may not be able to see this computer.',
+    fwText: 'Windows Firewall has not been given permission for this app.',
+    fwFix: 'Allow', fwAllowed: 'Firewall permission added', fwWaiting: 'Waiting for approval…',
+    dropHint: 'Drag files here', or: 'or', pickFiles: 'Choose files', clear: 'Clear',
+    sendTo: 'Send to',
+    sendHint: 'The Ekosistem app must be open on the other device and both devices must be on the same Wi-Fi.',
+    devicesHint: 'If a device is missing, open the app on it; it appears in the list within a few seconds.',
+    addByIpTitle: 'Add a device by IP address',
+    addByIpHint: 'If discovery does not work, enter the address shown in the phone app.',
+    add: 'Add', thisDeviceName: "This device's name", language: 'Language',
+    downloadFolder: 'Folder for received files', chooseFolder: 'Choose folder',
+    autostart: 'Start at login', askBeforeAccept: 'Ask before every transfer',
+    save: 'Save', saved: 'Saved', dataFolder: 'Data folder', version: 'Version',
+    thisComputer: 'this computer', device: 'Device', paired: 'Paired', new: 'New',
+    online: 'online', offline: 'offline', send: 'Send', unpair: 'Unpair', rename: 'Rename', pair: 'Pair',
+    noDevices: 'No devices found yet. Open the app on the other device.',
+    filesSelected: '{n} files selected', fileSelected: '1 file selected',
+    pairCodeTitle: 'Pairing code', pairCodeText: 'Enter the six-digit code shown on {name}.',
+    pairCodeInvalid: 'Enter the six-digit code.', pairedWith: 'Paired with {name}',
+    pairFailed: 'Pairing failed', unpairConfirm: 'Remove the pairing with {name}?',
+    unpaired: 'Pairing removed', devicesListFailed: 'Could not list devices',
+    ok: 'OK', cancel: 'Cancel', sendFailed: 'Could not send',
+    preparing: 'Preparing…', sendingTo: 'Sending to {name}…', sentTo: 'Sent to {name} ✓',
+    sentOne: '1 file sent', sentMany: '{n} files sent', cancelled: 'Transfer cancelled',
+    remove: 'Remove',
+    cancelNote: 'The other device discards the unfinished file.',
+    tryAgain: 'Try again', dismiss: 'Dismiss', cancelSend: 'Cancel transfer',
+    remaining: 'about {time} left', fileOf: '{file} ({i}/{n})',
+    couldNotSave: 'Could not save', renameTitle: 'Rename device',
+    renameText: 'This name is shown only on this computer.',
+    namePlaceholder: 'Device name', nameRequired: 'Enter a name.',
+    checkUpdates: 'Check for updates', installUpdate: 'Install update', later: 'Later',
+    checkingUpdates: 'Checking…', upToDate: 'You have the latest version',
+    updateAvailable: 'Version {v} available', updateFailed: 'Update failed: {m}',
+    downloadingUpdate: 'Downloading update… {p}%',
+  },
+  tr: {
+    openFolder: 'Alınan dosyalar', tabSend: 'Gönder', tabDevices: 'Cihazlar', tabSettings: 'Ayarlar',
+    fwTitle: 'Telefon bu bilgisayarı göremeyebilir.',
+    fwText: "Windows Güvenlik Duvarı'ndan bu uygulamaya izin verilmedi.",
+    fwFix: 'İzin ver', fwAllowed: 'Güvenlik duvarı izni eklendi', fwWaiting: 'Onay bekleniyor…',
+    dropHint: 'Dosyaları buraya sürükleyin', or: 'ya da', pickFiles: 'Dosya seç', clear: 'Temizle',
+    sendTo: 'Gönderilecek cihaz',
+    sendHint: "Karşı cihazda Ekosistem uygulamasının açık ve iki cihazın aynı Wi-Fi'te olması gerekir.",
+    devicesHint: 'Bir cihaz görünmüyorsa karşı cihazda uygulamayı açın; cihaz birkaç saniye içinde listelenir.',
+    addByIpTitle: 'IP adresiyle cihaz ekle',
+    addByIpHint: 'Keşif çalışmazsa telefon uygulamasında gösterilen adresi elle girebilirsiniz.',
+    add: 'Ekle', thisDeviceName: 'Bu cihazın adı', language: 'Dil',
+    downloadFolder: 'İndirilen dosyaların klasörü', chooseFolder: 'Klasör seç',
+    autostart: 'Oturum açılışında başlat', askBeforeAccept: 'Her aktarım öncesi onay iste',
+    save: 'Kaydet', saved: 'Kaydedildi', dataFolder: 'Veri klasörü', version: 'Sürüm',
+    thisComputer: 'bu bilgisayar', device: 'Cihaz', paired: 'Eşleşmiş', new: 'Yeni',
+    online: 'çevrimiçi', offline: 'çevrimdışı', send: 'Gönder', unpair: 'Eşleşmeyi kaldır',
+    rename: 'Yeniden adlandır', pair: 'Eşleş',
+    noDevices: 'Henüz cihaz bulunamadı. Karşı cihazda uygulamayı açın.',
+    filesSelected: '{n} dosya seçildi', fileSelected: '1 dosya seçildi',
+    pairCodeTitle: 'Eşleşme kodu', pairCodeText: '{name} ekranında görünen altı basamaklı kodu girin.',
+    pairCodeInvalid: 'Altı basamaklı kodu girin.', pairedWith: '{name} ile eşleşildi',
+    pairFailed: 'Eşleşme başarısız', unpairConfirm: '{name} ile eşleşme kaldırılsın mı?',
+    unpaired: 'Eşleşme kaldırıldı', devicesListFailed: 'Cihazlar listelenemedi',
+    ok: 'Tamam', cancel: 'Vazgeç', sendFailed: 'Gönderilemedi',
+    preparing: 'Hazırlanıyor…', sendingTo: '{name} cihazına gönderiliyor…', sentTo: '{name} cihazına gönderildi ✓',
+    sentOne: '1 dosya gönderildi', sentMany: '{n} dosya gönderildi', cancelled: 'Gönderim iptal edildi',
+    remove: 'Kaldır',
+    cancelNote: 'Karşı cihaz yarım dosyayı siler.',
+    tryAgain: 'Yeniden dene', dismiss: 'Kapat', cancelSend: 'Gönderimi iptal et',
+    remaining: 'yaklaşık {time} kaldı', fileOf: '{file} ({i}/{n})',
+    couldNotSave: 'Kaydedilemedi', renameTitle: 'Cihazı yeniden adlandır',
+    renameText: 'Bu ad yalnızca bu bilgisayarda gösterilir.',
+    namePlaceholder: 'Cihaz adı', nameRequired: 'Bir ad girin.',
+    checkUpdates: 'Güncellemeleri kontrol et', installUpdate: 'Güncellemeyi kur', later: 'Daha sonra',
+    checkingUpdates: 'Kontrol ediliyor…', upToDate: 'En son sürümü kullanıyorsunuz',
+    updateAvailable: '{v} sürümü hazır', updateFailed: 'Güncelleme başarısız: {m}',
+    downloadingUpdate: 'Güncelleme indiriliyor… {p}%',
+  },
+};
+
+function t(key, vars) {
+  let text = (STRINGS[lang] || STRINGS.en)[key] ?? STRINGS.en[key] ?? key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) text = text.replaceAll(`{${k}}`, String(v));
+  }
+  return text;
+}
 
 async function ready() {
   for (let i = 0; i < 50 && !window.__TAURI__; i++) {
@@ -24,6 +115,15 @@ function formatBytes(n) {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  if (seconds < 60) return `${Math.ceil(seconds)} s`;
+  if (seconds < 3600) return `${Math.ceil(seconds / 60)} min`;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.ceil((seconds % 3600) / 60);
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
 function toast(message, isError = false) {
   const el = $('toast');
   el.textContent = message;
@@ -33,10 +133,76 @@ function toast(message, isError = false) {
 }
 
 function platformLabel(p) {
-  return p === 'android' ? 'Android' : p === 'windows' ? 'Windows' : p || 'Cihaz';
+  if (p === 'android') return 'Android';
+  if (p === 'windows') return 'Windows';
+  return p || t('device');
 }
 
-// ---------- Sekmeler ----------
+// ---------- Language ----------
+// ---------- Güncelleme (GitHub Releases; imza tauri-plugin-updater ile doğrulanır) ----------
+
+let pendingUpdate = null;
+
+function renderUpdateNotice() {
+  const notice = $('update-notice');
+  if (!pendingUpdate) {
+    notice.classList.add('hidden');
+    return;
+  }
+  notice.classList.remove('hidden');
+  $('update-notice-text').textContent = t('updateAvailable').replace('{v}', pendingUpdate.version);
+  $('update-notes').textContent = pendingUpdate.notes || '';
+}
+
+/** Yeni sürüm varsa üstte bildirim açar; `silent` ise sonucu yalnızca sürüm bulunca gösterir. */
+async function checkForUpdate(silent) {
+  const status = $('s-update-status');
+  if (!silent) status.textContent = t('checkingUpdates');
+  try {
+    const info = await invoke('check_update');
+    pendingUpdate = info || null;
+    renderUpdateNotice();
+    if (!silent) {
+      status.textContent = info
+        ? t('updateAvailable').replace('{v}', info.version)
+        : t('upToDate');
+    }
+  } catch (e) {
+    if (!silent) status.textContent = t('updateFailed').replace('{m}', String(e));
+  }
+}
+
+async function installUpdate() {
+  const button = $('update-install');
+  const bar = $('update-bar');
+  button.disabled = true;
+  bar.classList.remove('hidden');
+  button.textContent = t('downloadingUpdate').replace('{p}', 0);
+  try {
+    // Windows'ta kurulum bitince uygulama yeniden başlatılır; bu satır geri dönmeyebilir.
+    await invoke('install_update');
+  } catch (e) {
+    $('s-update-status').textContent = t('updateFailed').replace('{m}', String(e));
+  }
+  button.disabled = false;
+  button.textContent = t('installUpdate');
+  bar.classList.add('hidden');
+  $('update-fill').style.width = '0';
+}
+
+function applyLanguage() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
+  $('modal-ok').textContent = t('ok');
+  $('modal-cancel').textContent = t('cancel');
+  $('s-lang').value = lang;
+  renderDevices();
+  renderSelected();
+  renderProgress();
+  renderUpdateNotice();
+}
+
+// ---------- Tabs ----------
 window.ui = {
   showTab(tab) {
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -46,13 +212,13 @@ window.ui = {
 };
 document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => window.ui.showTab(b.dataset.tab)));
 
-// ---------- Cihaz listesi ----------
+// ---------- Device list ----------
 async function refresh() {
   try {
     devices = await invoke('list_devices');
     renderDevices();
   } catch (e) {
-    toast(`Cihazlar listelenemedi: ${e}`, true);
+    toast(`${t('devicesListFailed')}: ${e}`, true);
   }
 }
 
@@ -61,14 +227,15 @@ function deviceCard(d, mode) {
   el.className = `device${d.online ? ' online' : ''}`;
   const info = document.createElement('div');
   info.className = 'info';
-  info.innerHTML = `<div class="name">${escapeHtml(d.name)}<span class="badge${d.paired ? ' ok' : ''}">${d.paired ? 'Eşleşmiş' : 'Yeni'}</span></div>
-    <div class="meta">${platformLabel(d.platform)} · ${d.online ? 'çevrimiçi' : 'çevrimdışı'}${d.addr ? ' · ' + escapeHtml(d.addr) : ''}</div>`;
+  const renamed = d.reportedName && d.reportedName !== d.name;
+  info.innerHTML = `<div class="name">${escapeHtml(d.name)}<span class="badge${d.paired ? ' ok' : ''}">${d.paired ? t('paired') : t('new')}</span></div>
+    <div class="meta">${platformLabel(d.platform)} · ${d.online ? t('online') : t('offline')}${d.addr ? ' · ' + escapeHtml(d.addr) : ''}${renamed ? ` · ${escapeHtml(d.reportedName)}` : ''}</div>`;
   el.appendChild(info);
 
   if (mode === 'send') {
     const btn = document.createElement('button');
     btn.className = 'primary';
-    btn.textContent = 'Gönder';
+    btn.textContent = t('send');
     btn.disabled = !d.paired || !d.online || selected.length === 0 || sending;
     btn.addEventListener('click', () => send(d));
     el.appendChild(btn);
@@ -76,19 +243,25 @@ function deviceCard(d, mode) {
     if (d.paired) {
       const btn = document.createElement('button');
       btn.className = 'primary';
-      btn.textContent = 'Gönder';
+      btn.textContent = t('send');
       btn.disabled = !d.online || selected.length === 0 || sending;
       btn.addEventListener('click', () => send(d));
       el.appendChild(btn);
+      const ren = document.createElement('button');
+      ren.className = 'ghost';
+      ren.textContent = t('rename');
+      ren.disabled = sending;
+      ren.addEventListener('click', () => rename(d));
+      el.appendChild(ren);
       const un = document.createElement('button');
       un.className = 'danger';
-      un.textContent = 'Eşleşmeyi kaldır';
+      un.textContent = t('unpair');
       un.addEventListener('click', () => unpair(d));
       el.appendChild(un);
     } else {
       const btn = document.createElement('button');
       btn.className = 'primary';
-      btn.textContent = 'Eşleş';
+      btn.textContent = t('pair');
       btn.disabled = !d.online;
       btn.addEventListener('click', () => pair(d));
       el.appendChild(btn);
@@ -104,7 +277,7 @@ function renderDevices() {
     if (!devices.length) {
       const empty = document.createElement('div');
       empty.className = 'empty';
-      empty.textContent = 'Henüz cihaz bulunamadı. Karşı cihazda uygulamayı açın.';
+      empty.textContent = t('noDevices');
       box.appendChild(empty);
       continue;
     }
@@ -112,7 +285,7 @@ function renderDevices() {
   }
 }
 
-// ---------- Dosya seçimi ----------
+// ---------- File selection ----------
 function addPaths(paths) {
   for (const p of paths) if (!selected.includes(p)) selected.push(p);
   renderSelected();
@@ -120,7 +293,9 @@ function addPaths(paths) {
 function renderSelected() {
   const box = $('selected');
   box.classList.toggle('hidden', selected.length === 0);
-  $('selected-count').textContent = `${selected.length} dosya seçildi`;
+  $('selected-count').textContent = selected.length === 1 ? t('fileSelected') : t('filesSelected', { n: selected.length });
+  // Gönderim sürerken seçim değiştirilemez: iptal düğmesi tek çıkıştır.
+  $('clear').disabled = sending;
   const list = $('selected-list');
   list.innerHTML = '';
   for (const p of selected) {
@@ -135,28 +310,34 @@ async function pickFiles() {
   if (paths && paths.length) addPaths(paths);
 }
 
-// ---------- Eşleşme ----------
-function askPin(title, text) {
+// ---------- Dialogs ----------
+/** Modal with a text field. `kind` 'pin' (six digits) or 'text'. Resolves to the value or null. */
+function askInput({ title, text, kind, value = '', placeholder = '', errorText = '' }) {
   return new Promise((resolve) => {
     const modal = $('modal');
+    const input = $('modal-input');
     $('modal-title').textContent = title;
     $('modal-text').textContent = text;
-    const input = $('modal-input');
-    input.value = '';
+    input.value = value;
+    input.placeholder = placeholder;
+    input.maxLength = kind === 'pin' ? 6 : 32;
+    input.inputMode = kind === 'pin' ? 'numeric' : 'text';
+    input.classList.toggle('pin', kind === 'pin');
     $('modal-error').textContent = '';
     modal.classList.remove('hidden');
     input.focus();
-    const done = (value) => {
+    const done = (result) => {
       modal.classList.add('hidden');
       $('modal-ok').onclick = null;
       $('modal-cancel').onclick = null;
       input.onkeydown = null;
-      resolve(value);
+      resolve(result);
     };
     $('modal-ok').onclick = () => {
       const v = input.value.trim();
-      if (/^\d{6}$/.test(v)) done(v);
-      else $('modal-error').textContent = 'Altı basamaklı kodu girin.';
+      const valid = kind === 'pin' ? /^\d{6}$/.test(v) : v.length > 0;
+      if (valid) done(v);
+      else $('modal-error').textContent = errorText;
     };
     $('modal-cancel').onclick = () => done(null);
     input.onkeydown = (e) => {
@@ -166,61 +347,214 @@ function askPin(title, text) {
   });
 }
 
+// ---------- Pairing ----------
 async function pair(d) {
   try {
     await invoke('start_pair', { deviceId: d.id });
-    const pin = await askPin('Eşleşme kodu', `${d.name} ekranında görünen altı basamaklı kodu girin.`);
+    const pin = await askInput({
+      title: t('pairCodeTitle'),
+      text: t('pairCodeText', { name: d.name }),
+      kind: 'pin',
+      errorText: t('pairCodeInvalid'),
+    });
     if (!pin) return;
     await invoke('complete_pair', { deviceId: d.id, pin });
-    toast(`${d.name} ile eşleşildi`);
+    toast(t('pairedWith', { name: d.name }));
   } catch (e) {
-    toast(`Eşleşme başarısız: ${e}`, true);
+    toast(`${t('pairFailed')}: ${e}`, true);
   }
   refresh();
 }
 
 async function unpair(d) {
-  if (!confirm(`${d.name} ile eşleşme kaldırınsın mı?`)) return;
+  if (!confirm(t('unpairConfirm', { name: d.name }))) return;
   try {
     await invoke('unpair', { deviceId: d.id });
-    toast('Eşleşme kaldırıldı');
+    toast(t('unpaired'));
   } catch (e) {
     toast(String(e), true);
   }
   refresh();
 }
 
-// ---------- Gönderme ----------
+async function rename(d) {
+  const name = await askInput({
+    title: t('renameTitle'),
+    text: t('renameText'),
+    kind: 'text',
+    value: d.name,
+    placeholder: t('namePlaceholder'),
+    errorText: t('nameRequired'),
+  });
+  if (name === null || name === d.name) return;
+  try {
+    await invoke('rename_peer', { deviceId: d.id, name });
+  } catch (e) {
+    toast(String(e), true);
+  }
+  refresh();
+}
+
+// ---------- Sending ----------
+// The panel at the top of the window shows the state of the current transfer so that a
+// long upload is never silent: percent, bytes, speed, time left and a cancel button.
+const progress = { state: 'idle', target: null, message: '', pct: 0, detail: '', hideTimer: null };
+let speed = 0;
+let lastSample = null;
+
+function showProgress(state, target, message = '') {
+  clearTimeout(progress.hideTimer);
+  progress.state = state;
+  progress.target = target;
+  progress.message = message;
+  if (state === 'sending') {
+    progress.pct = 0;
+    progress.detail = t('preparing');
+    speed = 0;
+    lastSample = null;
+  }
+  renderProgress();
+}
+
+function renderProgress() {
+  const panel = $('progress');
+  if (progress.state === 'idle') {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+  const target = progress.target;
+  panel.className = `progress ${progress.state}`;
+  const title = $('progress-title');
+  const pct = $('progress-pct');
+  const detail = $('progress-detail');
+  const actions = $('progress-actions');
+  actions.innerHTML = '';
+  $('progress-fill').style.width = `${progress.pct}%`;
+
+  if (progress.state === 'sending') {
+    title.textContent = t('sendingTo', { name: target.name });
+    pct.textContent = progress.pct ? `${progress.pct}%` : '';
+    detail.textContent = progress.detail;
+    const cancel = document.createElement('button');
+    cancel.className = 'danger';
+    cancel.textContent = t('cancelSend');
+    cancel.addEventListener('click', async () => {
+      cancel.disabled = true;
+      await invoke('cancel_send');
+    });
+    actions.appendChild(cancel);
+  } else if (progress.state === 'sent') {
+    title.textContent = t('sentTo', { name: target.name });
+    pct.textContent = '100%';
+    $('progress-fill').style.width = '100%';
+    detail.textContent = progress.detail;
+  } else if (progress.state === 'cancelled') {
+    title.textContent = t('cancelled');
+    pct.textContent = '';
+    detail.textContent = t('cancelNote');
+    actions.appendChild(dismissButton());
+  } else if (progress.state === 'error') {
+    title.textContent = t('sendFailed');
+    pct.textContent = '';
+    detail.textContent = progress.message;
+    const retry = document.createElement('button');
+    retry.className = 'primary';
+    retry.textContent = t('tryAgain');
+    retry.disabled = !target || !target.online;
+    retry.addEventListener('click', () => send(target));
+    actions.append(retry, dismissButton());
+  }
+}
+
+function dismissButton() {
+  const b = document.createElement('button');
+  b.className = 'ghost';
+  b.textContent = t('dismiss');
+  b.addEventListener('click', () => showProgress('idle', null));
+  return b;
+}
+
+function scheduleHide(ms) {
+  clearTimeout(progress.hideTimer);
+  progress.hideTimer = setTimeout(() => showProgress('idle', null), ms);
+}
+
 async function send(d) {
   if (!selected.length || sending) return;
   sending = true;
+  showProgress('sending', d);
   renderDevices();
-  const progress = $('progress');
-  progress.classList.remove('hidden');
-  $('progress-title').textContent = `${d.name} dosyaya gönderiliyor…`;
-  $('progress-fill').style.width = '0%';
-  $('progress-pct').textContent = '';
   try {
     await invoke('send_files', { deviceId: d.id, paths: selected });
   } catch (e) {
     sending = false;
-    progress.classList.add('hidden');
-    toast(`Gönderilemedi: ${e}`, true);
+    progress.state = 'error';
+    progress.message = String(e);
+    renderProgress();
     renderDevices();
   }
 }
 
-// ---------- Ayarlar ----------
+function onSendProgress(p) {
+  if (progress.state !== 'sending') return;
+  const pct = p.totalSize ? Math.floor((p.totalSent / p.totalSize) * 100) : 0;
+  progress.pct = Math.min(100, pct);
+  // Speed from the change in bytes since the previous event (smoothed).
+  const now = performance.now();
+  if (lastSample && p.totalSent >= lastSample.sent) {
+    const instant = ((p.totalSent - lastSample.sent) / (now - lastSample.at)) * 1000;
+    speed = speed ? speed * 0.7 + instant * 0.3 : instant;
+  }
+  lastSample = { sent: p.totalSent, at: now };
+  const parts = [t('fileOf', { file: p.fileName, i: p.fileIndex + 1, n: p.fileCount }),
+    `${formatBytes(p.totalSent)} / ${formatBytes(p.totalSize)}`];
+  if (speed > 0) {
+    parts.push(`${formatBytes(speed)}/s`);
+    const left = formatDuration((p.totalSize - p.totalSent) / speed);
+    if (left) parts.push(t('remaining', { time: left }));
+  }
+  progress.detail = parts.join(' · ');
+  renderProgress();
+}
+
+function onSendDone(e) {
+  sending = false;
+  clearTimeout(progress.hideTimer);
+  const target = progress.target;
+  if (e.payload.ok) {
+    const count = selected.length;
+    progress.state = 'sent';
+    progress.pct = 100;
+    progress.detail = count === 1 ? t('sentOne') : t('sentMany', { n: count });
+    selected = [];
+    renderSelected();
+    scheduleHide(5000);
+  } else if (e.payload.cancelled) {
+    progress.state = 'cancelled';
+    scheduleHide(5000);
+  } else {
+    progress.state = 'error';
+    progress.message = e.payload.message || '';
+  }
+  renderProgress();
+  renderDevices();
+}
+
+// ---------- Settings ----------
 async function loadSettings() {
   const s = await invoke('get_settings');
+  lang = s.language || 'en';
   $('s-name').value = s.deviceName;
+  $('s-lang').value = lang;
   $('s-dir').value = s.downloadDir;
   $('s-autostart').checked = s.autostart;
   $('s-ask').checked = s.askBeforeAccept;
   $('s-datadir').textContent = s.dataDir;
   $('s-version').textContent = s.version;
-  $('me').textContent = `${s.deviceName} · bu bilgisayar`;
+  $('me').textContent = `${s.deviceName} · ${t('thisComputer')}`;
   renderStatic(s.staticAddresses);
+  applyLanguage();
 }
 function renderStatic(list) {
   const ul = $('static-list');
@@ -231,6 +565,7 @@ function renderStatic(list) {
     const b = document.createElement('button');
     b.className = 'danger';
     b.textContent = '×';
+    b.title = t('remove');
     b.addEventListener('click', async () => {
       const s = await invoke('remove_static_address', { address: a });
       renderStatic(s.staticAddresses);
@@ -245,7 +580,7 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-// ---------- Güvenlik duvarı ----------
+// ---------- Firewall ----------
 function showFirewall(fw) {
   $('fw-banner').classList.toggle('hidden', fw.allowed);
   $('fw-detail').textContent = fw.allowed ? '' : `(${fw.detail})`;
@@ -266,7 +601,7 @@ window.addEventListener('focus', () => {
   if (!$('fw-banner').classList.contains('hidden')) checkFirewall();
 });
 
-// ---------- Başlat ----------
+// ---------- Start ----------
 async function main() {
   await ready();
   $('open-folder').addEventListener('click', () => invoke('open_download_dir_cmd'));
@@ -290,11 +625,25 @@ async function main() {
         autostart: $('s-autostart').checked,
         askBeforeAccept: $('s-ask').checked,
       });
-      $('me').textContent = `${s.deviceName} · bu bilgisayar`;
-      $('s-status').textContent = 'Kaydedildi';
+      $('me').textContent = `${s.deviceName} · ${t('thisComputer')}`;
+      $('s-status').textContent = t('saved');
       setTimeout(() => { $('s-status').textContent = ''; }, 2000);
     } catch (e) {
-      toast(`Kaydedilemedi: ${e}`, true);
+      toast(`${t('couldNotSave')}: ${e}`, true);
+    }
+  });
+  // Dil hemen uygulanır (kaydet düğmesi gerekmez); tepsi menüsü ve band da yenilenir.
+  $('s-lang').addEventListener('change', async (ev) => {
+    const next = ev.target.value;
+    if (next === lang) return;
+    try {
+      const s = await invoke('set_settings', { language: next });
+      lang = s.language || 'en';
+      $('me').textContent = `${s.deviceName} · ${t('thisComputer')}`;
+      applyLanguage();
+    } catch (e) {
+      toast(`${t('couldNotSave')}: ${e}`, true);
+      ev.target.value = lang;
     }
   });
   $('s-dir-pick').addEventListener('click', async () => {
@@ -317,22 +666,32 @@ async function main() {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(refresh, 400);
   });
-  await listen('send-progress', (e) => {
-    const p = e.payload;
-    const pct = p.totalSize ? Math.round((p.totalSent / p.totalSize) * 100) : 0;
-    $('progress-fill').style.width = `${pct}%`;
-    $('progress-pct').textContent = `${pct}% · ${formatBytes(p.totalSent)} / ${formatBytes(p.totalSize)}`;
-    $('progress-title').textContent = `${p.fileName} (${p.fileIndex + 1}/${p.fileCount})`;
+  await listen('send-progress', (e) => onSendProgress(e.payload));
+  await listen('send-done', (e) => onSendDone(e));
+  await listen('language-changed', async () => {
+    const s = await invoke('get_settings');
+    lang = s.language || 'en';
+    $('me').textContent = `${s.deviceName} · ${t('thisComputer')}`;
+    applyLanguage();
   });
-  await listen('send-done', (e) => {
-    sending = false;
-    $('progress').classList.add('hidden');
-    if (e.payload.ok) {
-      selected = [];
-      renderSelected();
-    }
-    renderDevices();
+  await listen('update-progress', (e) => {
+    const fraction = Number(e.payload);
+    const pct = Math.max(0, Math.min(100, Math.round(fraction * 100)));
+    $('update-fill').style.width = pct + '%';
+    $('update-install').textContent = t('downloadingUpdate').replace('{p}', pct);
   });
+  $('s-update-check').addEventListener('click', () => checkForUpdate(false));
+  $('update-install').addEventListener('click', installUpdate);
+  $('update-later').addEventListener('click', () => {
+    pendingUpdate = null;
+    renderUpdateNotice();
+  });
+  // Açılışta günde bir kez sessiz kontrol; yeni sürüm varsa üstte bildirim görünür.
+  const lastCheck = Number(localStorage.getItem('lastUpdateCheck') || 0);
+  if (Date.now() - lastCheck > 24 * 60 * 60 * 1000) {
+    localStorage.setItem('lastUpdateCheck', String(Date.now()));
+    checkForUpdate(true);
+  }
 
   const tab = await invoke('take_initial_tab');
   window.ui.showTab(tab || 'send');
@@ -342,16 +701,16 @@ async function main() {
   $('fw-fix').addEventListener('click', async () => {
     const button = $('fw-fix');
     button.disabled = true;
-    button.textContent = 'Onay bekleniyor…';
+    button.textContent = t('fwWaiting');
     try {
       const fw = await invoke('firewall_fix');
       showFirewall(fw);
-      if (fw.allowed) toast('Güvenlik duvarı izni eklendi');
+      if (fw.allowed) toast(t('fwAllowed'));
     } catch (e) {
       toast(String(e), true);
     } finally {
       button.disabled = false;
-      button.textContent = 'İzin ver';
+      button.textContent = t('fwFix');
     }
   });
   await refresh();
@@ -359,6 +718,6 @@ async function main() {
 
 main().catch((e) => {
   const el = $('toast');
-  el.textContent = `Başlatılamadı: ${e}`;
+  el.textContent = `${e}`;
   el.className = 'toast err';
 });

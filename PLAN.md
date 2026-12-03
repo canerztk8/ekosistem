@@ -460,6 +460,22 @@ gerçekleşen durumu kaydeder.
 3. **Bilgisayar uyku modundayken gönderme:** Desteklenmez (plan aynen geçerli).
 4. **Ad:** "Ekosistem", hizmet adı `_ekosistem._tcp`.
 5. **İnternet:** Gerekmez; her şey yerel ağda.
+6. **Arayüz dili:** Varsayılan İngilizce, Türkçe seçenek olarak kalır (her iki uygulamada).
+   Çekirdek katmanlar (Rust çekirdeği, Kotlin çekirdeği) yalnızca İngilizce mesaj üretir;
+   çeviri arayüz katmanında yapılır: masaüstünde `src-tauri/src/i18n.rs` (hata mesajları,
+   tepsi menüsü) ve `ui/app.js` içindeki `STRINGS` tablosu; telefonda `res/values` (İngilizce)
+   ve `res/values-tr` dizinleri, seçim `AppLocale` ile etkinlik bağlamına uygulanır.
+7. **Gönderimi iptal:** Her iki tarafta da var. İptal edilen aktarımın yarım dosyası alıcıda silinir
+   (`/v1/transfer/{id}/cancel`); gönderici başarısızlıkta da aynı uç noktayı çağırır.
+8. **Eşleşmiş cihaza ad verme:** Evet; ad yalnızca adı veren cihazda saklanır (`peers.json` içinde
+   `alias`), karşı cihaza gönderilmez.
+9. **Dağıtım ve güncelleme:** Kaynak kodu MIT lisansıyla GitHub'da açık (`canerztk8/ekosistem`);
+   kurulum dosyaları GitHub Releases'te. Windows uygulaması `tauri-plugin-updater` ile `latest.json`'i
+   okur, imzayı doğrular ve kendini kurar. Android uygulaması `releases/latest` API'sine bakar, APK'yı
+   indirir (GitHub özeti vermişse SHA-256 ile doğrular) ve sistem yükleyicisini açar; Android, mağaza
+   dışı kurulum için kullanıcı onayı ister. Her iki uygulamada da kontrol günde bir kez yapılır ve
+   kapatılabilir. Play Store, 25 dolarlık tek seferlik geliştirici hesabı gerektirdiği için bu aşamada
+   kullanılmadı; ileride geçilirse mevcut APK anahtarıyla eşleşme korunmalıdır.
 
 **Plandan farklılaşan noktalar**
 
@@ -481,24 +497,43 @@ gerçekleşen durumu kaydeder.
 - **Android kütüphane sürümleri:** compileSdk 35 ile uyumlu kararlaşmış sürümler kullanıldı
   (Compose BOM 2025.05.01, activity 1.10.1, core 1.16.0, lifecycle 2.9.1). Daha yenileri
   compileSdk 36+ ve AGP 9 ister.
+- **"builder error" (bir dosya gönderilirken):** mDNS bazen cihazı önce IPv6 adresiyle
+  döndürüyordu; istemci `https://fe80::…:43110` gibi geçersiz bir URL kuruyor ve reqwest
+  "builder error" veriyordu (ikinci denemede adres sırası değiştiği için bağlanıyordu).
+  Düzeltme: IPv6 adresleri URL'de köşeli parantezle yazılır; adlar IPv4 → genel IPv6 →
+  bağlantı-yerel IPv6 sırasına dizilir ve sırayla 2,5 saniyelik yoklamayla ilk ulaşılana bağlanılır.
+  Aynı hata telefondaki `Sender` için de köşeli parantezle giderildi.
+- **Hata sessiz kalması:** masaüstü penceresi hataları yalnızca 8 saniyelik bantta gösteriyor,
+  ana pencere "Temizle" durumuna dönüyordu; büyük bir film 10 dakika boyunca hiçbir geri bildirim
+  vermeden gönderiliyordu. Artık ana alanın üstünde kalıcı bir ilerleme paneli var: yüzde, hız,
+  kalan süre ve İptal düğmesi; hata/iptal/başarısızlık aynı panelde görünür kalır.
+- **Telefonda uzun aktarım:** ekran kapanınca alıcı 15 saniye sonra duruyordu; film alırken bu
+  aktarımı öldürüyordu. Artık dosya alınırken ekran açık tutulur (`FLAG_KEEP_SCREEN_ON`) ve
+  alıcı aktarım bitene kadar kapatılmaz. Alıcıya `onFailed` kancası eklendi: karşı taraf iptal
+  eder ya da bağlantı koparsa ilerleme çubuğu takılı kalmaz.
+- **Telefonda alınanlar listesi:** her dosyanın yanında alınma saati ve kaydedildiği klasör
+  görünür; Aç / Paylaş (sistem paylaşım menüsü) / Sil (onaylı) düğmeleri vardır.
 
 **Doğrulama (bu bilgisayarda ölçülenler)**
 
-- Rust çekirdeği: 4 birim + 7 entegrasyon testi geçti (eşleşme, aktarım, ret, yanlış sertifika,
-  boyut uyuşmazlığı, kalıcılık, UDP ve mDNS keşfi, yayın trafiği altında art arda açılıp kapanma).
+- Rust çekirdeği: 5 birim + 8 entegrasyon testi geçti (eşleşme, aktarım, ret, yanlış sertifika,
+  boyut uyuşmazlığı, iptal edilen aktarımın dosya bırakmaması, kalıcılık, UDP ve mDNS keşfi,
+  yayın trafiği altında art arda açılıp kapanma).
   Entegrasyon ikilisi art arda 20 kez koşturuldu; hiçbirinde takılma olmadı.
-- Android (JVM): 10 test geçti. İkisi çapraz uyum denemesidir: Rust istemcisi Kotlin
-  alıcıya, Kotlin gönderici Rust sunucusuna 1,5–2 MB dosya gönderip bayt bayt doğruladı.
+- Android (JVM): 15 test geçti (2 çapraz uyum denemesi bayrağı gerektirdiği için atlandı). Aralarında
+  iptal edilen gönderimin alıcıda dosya bırakmadığı, IPv6 adresinin URL için köşeli parantezlenmesi
+  ve cihaz takma adı vardır.
 - Masaüstü uygulaması (sürüm derlemesi): pencere açıkken `/v1/info` 200, kimliksiz korumalı
   uçlar 401; pencere kapatılınca WebView2 alt süreçleri kalmıyor, süreç 10 saniyede 0,000 s CPU
   ile tepside bekliyor (çalışma kümesi ~42 MB, özel bellek 6,1 MB); HTTPS alıcısı çalışmaya
-  devam ediyor. NSIS kurulum paketi üretildi: `Ekosistem_0.1.0_x64-setup.exe` (2,35 MB).
+  devam ediyor. NSIS kurulum paketi üretildi: `Ekosistem_0.1.0_x64-setup.exe` (2,37 MB).
 
 **Henüz yapılmayanlar**
 
 - Gerçek telefondan uçtan uca deneme: bu oturumda telefona `adb` ile bağlanılamadı
   (cihaz takılı değil, emülatör için sanallaştırma kapalı). APK üretildi; telefona
-  yüklenip denenmeli.
+  yüklenip denenmeli. Telefon arayüzündeki yeni parçalar (dil seçimi, alınanlar satırı,
+  iptal düğmesi) yalnızca derlenerek doğrulandı.
 - Android sürüm (release) imzası ve R8 ile küçültme; şu an debug APK var.
 - Planın 4. ve 5. aşamalarındaki incelikler ("Arka planda al" modu, hotspot yedeği,
   uyandırma, direct share, otomatik güncelleme) bilinçli olarak dışarıda bırakıldı.

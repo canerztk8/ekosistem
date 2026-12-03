@@ -6,11 +6,47 @@ use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::io;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// Kullanıcı gönderimi iptal etti.
+#[derive(Debug, Clone, Copy)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("transfer cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Gönderimin kullanıcı tarafından iptal edilmesini sağlayan bayrak. Akışı okuyan taraf
+/// her okumada kontrol eder; bayrak kalkınca okuma hata verir ve istek gövdesi kesilir.
+#[derive(Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// İptal edildiyse hata döner.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if self.is_cancelled() {
+            Err(anyhow::Error::new(Cancelled))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// Yazarken özet hesaplayan yazıcı. `into_parts` ile dosya, özet ve bayt sayısı döner.
 pub struct HashingWriter<W> {
@@ -65,6 +101,7 @@ pub struct HashingReader<R> {
     hasher: Arc<Mutex<Sha256>>,
     read: Arc<AtomicU64>,
     on_progress: Option<Box<dyn FnMut(u64) + Send>>,
+    cancel: Option<CancelFlag>,
 }
 
 impl<R> HashingReader<R> {
@@ -79,7 +116,13 @@ impl<R> HashingReader<R> {
             hasher,
             read,
             on_progress,
+            cancel: None,
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: CancelFlag) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 }
 
@@ -89,6 +132,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for HashingReader<R> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let Some(cancel) = self.cancel.as_ref() {
+            if cancel.is_cancelled() {
+                // Gövde akışı hata verir; istemci isteği keser.
+                return Poll::Ready(Err(io::Error::other(Cancelled)));
+            }
+        }
         let before = buf.filled().len();
         ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
         let n = buf.filled().len() - before;
@@ -166,7 +215,7 @@ where
     }
     if desc.size > 0 && written != desc.size {
         let _ = tokio::fs::remove_file(&part_path).await;
-        anyhow::bail!("boyut uyuşmuyor: beklenen {} bayt, gelen {}", desc.size, written);
+        anyhow::bail!("size mismatch: expected {} bytes, received {}", desc.size, written);
     }
     if is_overwrite {
         let _ = tokio::fs::remove_file(&final_path).await;

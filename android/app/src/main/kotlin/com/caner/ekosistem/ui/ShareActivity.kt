@@ -36,6 +36,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,12 +44,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.Container
 import com.caner.ekosistem.EkosistemApp
+import com.caner.ekosistem.R
 import com.caner.ekosistem.UploadState
 import com.caner.ekosistem.core.Device
 import com.caner.ekosistem.core.Discovery
@@ -61,6 +65,10 @@ class ShareActivity : ComponentActivity() {
     private val container get() = (application as EkosistemApp).container
     private var discovery: Discovery? = null
     private val main = Handler(Looper.getMainLooper())
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocale.wrap(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -103,6 +111,23 @@ class ShareActivity : ComponentActivity() {
     }
 }
 
+/** Son ~5 saniyedeki ilerlemeye göre aktarım hızını (bayt/saniye) hesaplar. */
+class SpeedMeter {
+    private val samples = ArrayDeque<Pair<Long, Long>>()
+
+    fun push(now: Long, bytes: Long): Long {
+        samples.addLast(now to bytes)
+        while (samples.size > 2 && now - samples.first().first > WINDOW_MS) samples.removeFirst()
+        val first = samples.first()
+        val seconds = (now - first.first) / 1000.0
+        return if (seconds >= 0.5) ((bytes - first.second) / seconds).toLong() else 0L
+    }
+
+    private companion object {
+        const val WINDOW_MS = 5_000L
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: String?, onFinish: () -> Unit) {
@@ -113,6 +138,8 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
     var pairing by remember { mutableStateOf<Device?>(null) }
     var addingAddress by remember { mutableStateOf(false) }
     var names by remember { mutableStateOf<List<String>>(emptyList()) }
+    val meter = remember { SpeedMeter() }
+    val speed = remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(Unit) {
         names = uris.map { displayName(context, it) }
@@ -133,11 +160,15 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
+    val running = upload as? UploadState.Running
+    LaunchedEffect(running?.totalSent) {
+        if (running != null) speed.longValue = meter.push(System.currentTimeMillis(), running.totalSent)
+    }
 
     val title = when {
-        uris.size == 1 -> "'${names.firstOrNull() ?: "dosya"}' gönder"
-        uris.size > 1 -> "${uris.size} dosya gönder"
-        else -> "Metin gönder"
+        uris.size == 1 -> stringResource(R.string.send_one, names.firstOrNull() ?: stringResource(R.string.file_fallback))
+        uris.size > 1 -> stringResource(R.string.send_many, uris.size)
+        else -> stringResource(R.string.send_text)
     }
 
     Scaffold(
@@ -145,8 +176,10 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
             TopAppBar(
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 actions = {
-                    TextButton(onClick = { addingAddress = true }) { Text("IP ekle") }
-                    TextButton(onClick = { scope.launch { probeStaticAddresses(container) } }) { Text("Yenile") }
+                    TextButton(onClick = { addingAddress = true }) { Text(stringResource(R.string.add_ip)) }
+                    TextButton(onClick = { scope.launch { probeStaticAddresses(container) } }) {
+                        Text(stringResource(R.string.refresh))
+                    }
                 },
             )
         },
@@ -154,39 +187,83 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
             when (val state = upload) {
                 is UploadState.Running -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(24.dp))
-                        Spacer(Modifier.width(16.dp))
-                        Column {
-                            Text(if (state.fileName.isEmpty()) "Hazırlanıyor…" else "Gönderiliyor: ${state.fileName}", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (state.totalSize > 0) {
-                                LinearProgressIndicator(
-                                    progress = { (state.totalSent.toFloat() / state.totalSize).coerceIn(0f, 1f) },
-                                    modifier = Modifier.fillMaxWidth(),
+                    val percent = if (state.totalSize > 0) (state.totalSent * 100 / state.totalSize).toInt() else 0
+                    val known = state.totalSize > 0
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (known) {
+                                Text(
+                                    stringResource(R.string.percent, percent),
+                                    style = MaterialTheme.typography.displaySmall,
                                 )
-                                Text("${formatBytes(state.totalSent)} / ${formatBytes(state.totalSize)}", style = MaterialTheme.typography.bodySmall)
+                            } else {
+                                CircularProgressIndicator(Modifier.size(24.dp))
                             }
+                            Spacer(Modifier.width(16.dp))
+                            Text(
+                                if (state.fileName.isEmpty()) stringResource(R.string.preparing)
+                                else stringResource(R.string.sending, state.fileName),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        if (known) {
+                            LinearProgressIndicator(
+                                progress = { (state.totalSent.toFloat() / state.totalSize).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                stringResource(
+                                    R.string.file_progress,
+                                    percent,
+                                    formatBytes(state.totalSent),
+                                    formatBytes(state.totalSize),
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            val rate = speed.longValue
+                            if (rate > 0) {
+                                Text(
+                                    stringResource(R.string.transfer_speed, formatBytes(rate)) + " · " +
+                                        stringResource(R.string.remaining, formatDuration((state.totalSize - state.totalSent) / rate)),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Button(onClick = { UploadService.cancel(context) }) {
+                            Text(stringResource(R.string.cancel_transfer))
                         }
                     }
                 }
 
                 is UploadState.Failed -> {
-                    Text("Gönderilemedi: ${state.message}", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.send_failed, state.message), color = MaterialTheme.colorScheme.error)
                     Spacer(Modifier.height(12.dp))
                     Row {
-                        Button(onClick = { container.setUpload(UploadState.Idle) }) { Text("Yeniden dene") }
+                        Button(onClick = { container.setUpload(UploadState.Idle) }) { Text(stringResource(R.string.retry)) }
                         Spacer(Modifier.width(8.dp))
-                        TextButton(onClick = onFinish) { Text("Kapat") }
+                        TextButton(onClick = onFinish) { Text(stringResource(R.string.close)) }
                     }
                 }
 
-                is UploadState.Done -> Text("Gönderildi ✓", style = MaterialTheme.typography.titleMedium)
+                is UploadState.Done -> Text(stringResource(R.string.sent), style = MaterialTheme.typography.titleMedium)
+
+                UploadState.Cancelled -> {
+                    Text(stringResource(R.string.cancelled), style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(12.dp))
+                    TextButton(onClick = { container.setUpload(UploadState.Idle); onFinish() }) {
+                        Text(stringResource(R.string.close))
+                    }
+                }
 
                 UploadState.Idle -> {
-                    Text("Hangi cihaza?", style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.who), style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
                     if (devices.isEmpty()) {
-                        Text("Cihaz aranıyor… Bilgisayarda Ekosistem penceresini açın.", style = MaterialTheme.typography.bodySmall)
+                        Text(stringResource(R.string.searching), style = MaterialTheme.typography.bodySmall)
                     }
                     LazyColumn(
                         contentPadding = PaddingValues(bottom = 16.dp),
@@ -233,7 +310,8 @@ private fun ShareDeviceRow(device: Device, onClick: () -> Unit) {
         Column(Modifier.fillMaxWidth()) {
             Text(device.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                "${platformLabel(device.platform)} · ${if (device.paired) "eşleşmiş" else "eşleşecek"}",
+                "${platformLabel(device.platform)} · " +
+                    stringResource(if (device.paired) R.string.paired_badge else R.string.will_pair),
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -251,5 +329,5 @@ private fun displayName(context: Context, uri: Uri): String {
     } catch (e: Exception) {
         // Varsayılan ad kullanılır.
     }
-    return uri.lastPathSegment ?: "dosya"
+    return uri.lastPathSegment ?: AppLocale.localized(context).getString(R.string.file_fallback)
 }

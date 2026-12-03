@@ -31,10 +31,10 @@ class MediaStoreSink(
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath(mime))
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        uri = resolver.insert(collection(mime), values) ?: throw IOException("dosya oluşturulamadı")
+        uri = resolver.insert(collection(mime), values) ?: throw IOException("could not create the file")
         out = resolver.openOutputStream(uri) ?: run {
             runCatching { resolver.delete(uri, null, null) }
-            throw IOException("dosya açılamadı")
+            throw IOException("could not open the file")
         }
     }
 

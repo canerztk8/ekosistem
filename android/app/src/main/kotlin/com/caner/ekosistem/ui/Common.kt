@@ -1,5 +1,6 @@
 package com.caner.ekosistem.ui
 
+import android.content.Context
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,12 +22,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.Container
 import com.caner.ekosistem.PairRequest
+import com.caner.ekosistem.R
 import com.caner.ekosistem.core.Device
 import com.caner.ekosistem.core.Https
 import com.caner.ekosistem.core.Protocol
@@ -37,7 +41,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.cert.CertificateException
+import javax.net.ssl.SSLHandshakeException
 
 fun formatBytes(n: Long): String = when {
     n >= 1L shl 30 -> "%.1f GB".format(n / (1L shl 30).toDouble())
@@ -46,21 +53,56 @@ fun formatBytes(n: Long): String = when {
     else -> "$n B"
 }
 
-fun friendlyError(e: Throwable): String = when (e) {
-    is SenderException -> e.message ?: "hata"
-    is CertificateException, is javax.net.ssl.SSLHandshakeException ->
-        "cihaz sertifikası uyuşmuyor; eşleşmeyi yenileyin"
-    is java.net.ConnectException, is java.net.UnknownHostException, is java.net.SocketTimeoutException ->
-        "cihaza bağlanılamadı (kapalı ya da başka ağda)"
-    else -> e.message ?: e.javaClass.simpleName
+/** Saniye cinsinden süreyi kısa biçimde gösterir (45 s, 3 min, 1 h 12 min). */
+@Composable
+fun formatDuration(seconds: Long): String = when {
+    seconds < 60 -> stringResource(R.string.duration_seconds, seconds)
+    seconds < 3600 -> stringResource(R.string.duration_minutes, seconds / 60)
+    else -> stringResource(R.string.duration_hours_minutes, seconds / 3600, (seconds % 3600) / 60)
+}
+
+/** Hata mesajını kullanıcı diline çevirir; çekirdek mesajları İngilizce üretir. */
+fun friendlyError(context: Context, e: Throwable): String {
+    val strings = AppLocale.localized(context)
+    return when (e) {
+        is Sender.Cancelled -> strings.getString(R.string.err_cancelled)
+        is Sender.Declined -> strings.getString(R.string.err_declined)
+        is SenderException -> when {
+            e.status == 401 -> strings.getString(R.string.err_cert)
+            e.status == 409 -> strings.getString(R.string.err_declined)
+            else -> e.message ?: strings.getString(R.string.err_unknown)
+        }
+        is CertificateException, is SSLHandshakeException -> strings.getString(R.string.err_cert)
+        is java.net.ConnectException, is UnknownHostException, is SocketTimeoutException ->
+            strings.getString(R.string.err_connect)
+        else -> e.message ?: strings.getString(R.string.err_unknown)
+    }
 }
 
 fun parseAddress(address: String): Pair<String, Int>? {
     val s = address.trim()
     if (s.isEmpty()) return null
-    val host = s.substringBefore(':').trim()
-    val port = s.substringAfter(':', Protocol.DEFAULT_PORT.toString()).trim().toIntOrNull() ?: return null
-    if (host.isEmpty() || port !in 1..65535) return null
+    val host: String
+    val portText: String
+    if (s.startsWith("[")) {
+        // [IPv6]:port
+        val end = s.indexOf(']')
+        if (end < 0) return null
+        host = s.substring(1, end)
+        portText = s.substring(end + 1).removePrefix(":")
+    } else {
+        // Kapı numarası yoksa varsayılan kapı kullanılır.
+        val idx = s.lastIndexOf(':')
+        if (idx < 0) {
+            host = s
+            portText = Protocol.DEFAULT_PORT.toString()
+        } else {
+            host = s.substring(0, idx)
+            portText = s.substring(idx + 1)
+        }
+    }
+    val port = portText.trim().let { if (it.isEmpty()) Protocol.DEFAULT_PORT else it.toIntOrNull() ?: return null }
+    if (host.isBlank() || port !in 1..65535) return null
     return host to port
 }
 
@@ -75,7 +117,7 @@ suspend fun probeStaticAddresses(container: Container) = withContext(Dispatchers
             container.upsertDevice(
                 Device(
                     id = info.id,
-                    name = info.name,
+                    name = peer?.displayName ?: info.name,
                     platform = info.platform,
                     host = addr,
                     port = port,
@@ -99,12 +141,12 @@ fun PairCodeDialog(request: PairRequest, onDismiss: () -> Unit) {
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Eşleşme isteği") },
+        title = { Text(stringResource(R.string.pair_request_title)) },
         text = {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                Text("'${request.peerName}' bu telefonla eşleşmek istiyor.")
+                Text(stringResource(R.string.pair_request_text, request.peerName))
                 Spacer(Modifier.height(8.dp))
-                Text("Karşı cihazdaki kod kutusuna şunu girin:", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.pair_request_hint), style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(12.dp))
                 Text(
                     request.pin,
@@ -115,7 +157,7 @@ fun PairCodeDialog(request: PairRequest, onDismiss: () -> Unit) {
                 )
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Tamam") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.ok)) } },
     )
 }
 
@@ -123,40 +165,47 @@ fun PairCodeDialog(request: PairRequest, onDismiss: () -> Unit) {
 @Composable
 fun PairDialog(container: Container, device: Device, onPaired: (Device) -> Unit, onDismiss: () -> Unit) {
     var pin by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("Karşı cihazdan kod isteniyor…") }
+    var requesting by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var startError by remember { mutableStateOf<String?>(null) }
+    var codeError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(device.id) {
         try {
             withContext(Dispatchers.IO) { container.senderFor(device).pairStart(container.identity) }
-            status = "${device.name} ekranında görünen 6 haneli kodu girin"
         } catch (e: Exception) {
-            error = "Eşleşme başlatılamadı: ${friendlyError(e)}"
+            startError = friendlyError(context, e)
         }
         busy = false
+        requesting = false
     }
+    val title = stringResource(R.string.pair_title, device.name)
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("${device.name} ile eşleş") },
+        title = { Text(title) },
         text = {
             Column {
                 if (busy) {
                     CircularProgressIndicator(Modifier.size(24.dp))
                 }
                 Spacer(Modifier.height(8.dp))
-                Text(status)
+                when {
+                    startError != null -> Text(stringResource(R.string.pair_start_failed, startError!!))
+                    requesting -> Text(stringResource(R.string.pair_requesting))
+                    else -> Text(stringResource(R.string.pair_enter_code, device.name))
+                }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = pin,
                     onValueChange = { pin = it.filter { c -> c.isDigit() }.take(6) },
-                    label = { Text("Kod") },
+                    label = { Text(stringResource(R.string.code)) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    isError = error != null,
-                    enabled = !busy,
+                    isError = codeError != null,
+                    enabled = !busy && startError == null,
                 )
-                error?.let {
+                codeError?.let {
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = MaterialTheme.colorScheme.error)
                 }
@@ -164,10 +213,10 @@ fun PairDialog(container: Container, device: Device, onPaired: (Device) -> Unit,
         },
         confirmButton = {
             TextButton(
-                enabled = pin.length == 6 && !busy,
+                enabled = pin.length == 6 && !busy && startError == null,
                 onClick = {
                     busy = true
-                    error = null
+                    codeError = null
                     scope.launch {
                         try {
                             val result = withContext(Dispatchers.IO) {
@@ -183,14 +232,18 @@ fun PairDialog(container: Container, device: Device, onPaired: (Device) -> Unit,
                                 ),
                             )
                         } catch (e: Exception) {
-                            error = if (e is SenderException && e.status == 401) "Kod yanlış ya da süresi doldu" else friendlyError(e)
+                            codeError = if (e is SenderException && e.status == 401) {
+                                context.getString(R.string.wrong_code)
+                            } else {
+                                friendlyError(context, e)
+                            }
                             busy = false
                         }
                     }
                 },
-            ) { Text("Eşleş") }
+            ) { Text(stringResource(R.string.pair)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("İptal") } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.cancel)) } },
     )
 }
 
@@ -198,23 +251,23 @@ fun PairDialog(container: Container, device: Device, onPaired: (Device) -> Unit,
 @Composable
 fun AddAddressDialog(container: Container, onDismiss: () -> Unit) {
     var value by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Cihaz adresi ekle") },
+        title = { Text(stringResource(R.string.add_address_title)) },
         text = {
             Column {
-                Text("Bilgisayarın Ekosistem penceresinde yazan adresi girin.", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.add_address_hint), style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = value,
-                    onValueChange = { value = it; error = null },
-                    label = { Text("IP:kapı") },
+                    onValueChange = { value = it; error = false },
+                    label = { Text(stringResource(R.string.address)) },
                     singleLine = true,
-                    placeholder = { Text("192.168.1.20:43110") },
-                    isError = error != null,
+                    placeholder = { Text(stringResource(R.string.address_example)) },
+                    isError = error,
                 )
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (error) Text(stringResource(R.string.address_example), color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
@@ -222,18 +275,26 @@ fun AddAddressDialog(container: Container, onDismiss: () -> Unit) {
                 onClick = {
                     val parsed = parseAddress(value)
                     if (parsed == null) {
-                        error = "Örnek: 192.168.1.20:43110"
+                        error = true
                     } else {
                         container.addStaticAddress("${parsed.first}:${parsed.second}")
                         onDismiss()
                     }
                 },
-            ) { Text("Ekle") }
+            ) { Text(stringResource(R.string.add)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("İptal") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
 
-/** Telefonun IPv4 adreslerini "ip:kapı" biçiminde döndürür (arayüzde göstermek için). */
+@Composable
+fun platformLabel(platform: String): String = when (platform.lowercase()) {
+    "windows", "linux", "macos", "darwin" -> stringResource(R.string.computer_label)
+    "android", "ios" -> stringResource(R.string.phone_label)
+    "" -> stringResource(R.string.device_label)
+    else -> platform
+}
+
+/** Telefonun IPv4 adreslerini "ip:port" biçiminde döndürür (arayüzde göstermek için). */
 fun localEndpoints(port: Int): List<String> =
     com.caner.ekosistem.core.Discovery.localAddresses().map { "$it:$port" }

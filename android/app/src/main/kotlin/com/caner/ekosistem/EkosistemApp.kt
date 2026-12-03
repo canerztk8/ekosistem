@@ -4,12 +4,14 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.caner.ekosistem.core.Device
 import com.caner.ekosistem.core.Https
 import com.caner.ekosistem.core.Identity
+import com.caner.ekosistem.core.MediaStoreSink
 import com.caner.ekosistem.core.MediaStoreSinkFactory
 import com.caner.ekosistem.core.Peer
 import com.caner.ekosistem.core.PeerStore
@@ -32,12 +34,18 @@ data class Incoming(val peerName: String, val fileName: String, val received: Lo
 
 data class PairRequest(val peerName: String, val pin: String, val at: Long)
 
-data class ReceivedItem(val peerName: String, val file: ReceiveServer.ReceivedFile)
+/** Alınan dosya; `receivedAt` dosyanın tamamen indiği andır (milisaniye). */
+data class ReceivedItem(
+    val peerName: String,
+    val file: ReceiveServer.ReceivedFile,
+    val receivedAt: Long,
+)
 
 sealed interface UploadState {
     data object Idle : UploadState
     data class Running(val fileName: String, val sent: Long, val size: Long, val totalSent: Long, val totalSize: Long) : UploadState
     data class Done(val files: Int, val bytes: Long, val target: String) : UploadState
+    data object Cancelled : UploadState
     data class Failed(val message: String) : UploadState
 }
 
@@ -75,6 +83,9 @@ class Container(private val app: Application) {
 
     private var server: ReceiveServer? = null
 
+    /** Seçili dile göre metinler (servis ve kanca mesajları için). */
+    private val strings: Context get() = AppLocale.localized(app)
+
     val receivePort: Int
         get() = server?.listeningPort ?: Protocol.DEFAULT_PORT
 
@@ -85,7 +96,30 @@ class Container(private val app: Application) {
     fun setDeviceName(name: String) {
         val cleaned = name.trim().take(32)
         prefs.edit().putString(KEY_NAME, cleaned).apply()
-        _message.value = "Cihaz adı kaydedildi (yeniden açıldığında kullanılır)"
+        _message.value = strings.getString(R.string.device_name_saved)
+    }
+
+    // ---- dil ----
+
+    fun language(): String = AppLocale.get(app)
+
+    /** Dili kaydeder; etkinlik bunun ardından yeniden oluşturulur. */
+    fun setLanguage(language: String) = AppLocale.set(app, language)
+
+    // ---- güncelleme kontrolü ----
+
+    /** Açılışta otomatik güncelleme kontrolü (varsayılan açık); kapatılırsa yalnızca elle yapılır. */
+    fun autoUpdateCheck(): Boolean = prefs.getBoolean(KEY_AUTO_UPDATE, true)
+
+    fun setAutoUpdateCheck(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_UPDATE, enabled).apply()
+    }
+
+    /** Son otomatik kontrolün zamanı; günde bir kez yeter. */
+    fun lastUpdateCheck(): Long = prefs.getLong(KEY_LAST_UPDATE_CHECK, 0L)
+
+    fun setUpdateCheckedNow() {
+        prefs.edit().putLong(KEY_LAST_UPDATE_CHECK, System.currentTimeMillis()).apply()
     }
 
     // ---- alıcı (yalnızca ekran açıkken) ----
@@ -96,7 +130,7 @@ class Container(private val app: Application) {
             server = ReceiveServer.start(identity, peers, MediaStoreSinkFactory(app.contentResolver), hooks)
             _receiver.value = ReceiverState.On(receivePort)
         } catch (e: Exception) {
-            _message.value = "Alıcı başlatılamadı: ${e.message}"
+            _message.value = strings.getString(R.string.receiver_failed, e.message ?: "")
         }
     }
 
@@ -115,18 +149,28 @@ class Container(private val app: Application) {
         override fun onPaired(peer: Peer) {
             main.post {
                 _peersVersion.value += 1
-                _message.value = "${peer.name} ile eşleşildi"
+                _message.value = strings.getString(R.string.paired_with, peer.displayName)
             }
         }
 
         override fun onReceived(peerName: String, files: List<ReceiveServer.ReceivedFile>) {
+            val at = System.currentTimeMillis()
             main.post {
                 _incoming.value = null
-                _received.value = (files.map { ReceivedItem(peerName, it) } + _received.value).take(50)
+                _received.value = (files.map { ReceivedItem(peerName, it, at) } + _received.value).take(50)
                 _message.value = if (files.size == 1) {
-                    "${peerName}: '${files[0].name}' alındı"
+                    strings.getString(R.string.received_one, peerName, files[0].name)
                 } else {
-                    "${peerName}: ${files.size} dosya alındı"
+                    strings.getString(R.string.received_many, peerName, files.size)
+                }
+            }
+        }
+
+        override fun onFailed(peerName: String, fileName: String) {
+            main.post {
+                val current = _incoming.value
+                if (current != null && current.fileName == fileName && current.peerName == peerName) {
+                    _incoming.value = null
                 }
             }
         }
@@ -135,7 +179,7 @@ class Container(private val app: Application) {
             main.post {
                 val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("Ekosistem", text))
-                _message.value = "${peerName} panoya metin gönderdi"
+                _message.value = strings.getString(R.string.clipboard_received, peerName)
             }
         }
 
@@ -147,6 +191,28 @@ class Container(private val app: Application) {
                 Incoming(peerName, fileName, received, size)
             }
         }
+    }
+
+    // ---- alınan dosyalar ----
+
+    /** Dosyayı MediaStore'dan siler. Yalnızca bu uygulamanın eklediği dosyalar silinebilir. */
+    fun deleteReceived(item: ReceivedItem): Boolean {
+        val deleted = try {
+            app.contentResolver.delete(Uri.parse(item.file.location), null, null) > 0
+        } catch (e: Exception) {
+            false
+        }
+        if (deleted) {
+            _received.value = _received.value.filterNot { it.file.location == item.file.location }
+        }
+        main.post {
+            _message.value = if (deleted) {
+                strings.getString(R.string.deleted, item.file.name)
+            } else {
+                strings.getString(R.string.delete_failed)
+            }
+        }
+        return deleted
     }
 
     // ---- keşif listesi ----
@@ -197,6 +263,16 @@ class Container(private val app: Application) {
         }
     }
 
+    /** Eşleşmiş cihaza kullanıcı adı verir (boş ad, cihazın kendi adına döner). */
+    fun renamePeer(id: String, alias: String?): Peer? {
+        val peer = peers.rename(id, alias) ?: return null
+        _peersVersion.value += 1
+        // Keşif listesindeki ad da hemen değişsin.
+        _devices.value = _devices.value.map { d -> if (d.id == id) d.copy(name = peer.displayName) else d }
+        _message.value = strings.getString(R.string.renamed)
+        return peer
+    }
+
     fun pairedPeers(): List<Peer> = peers.all()
 
     fun dismissPairRequest() {
@@ -221,6 +297,8 @@ class Container(private val app: Application) {
 
     companion object {
         private const val KEY_NAME = "device_name"
+        private const val KEY_AUTO_UPDATE = "auto_update_check"
+        private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
         private const val KEY_STATIC = "static_addresses"
     }
 }

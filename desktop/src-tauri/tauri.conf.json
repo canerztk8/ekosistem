@@ -15,7 +15,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "shortDescription": "Telefon ve bilgisayar arasında doğrudan dosya aktarımı",
     "icon": [
       "icons/32x32.png",
@@ -23,6 +25,18 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU0Qzc1QzkxRkFCRTk3MzQKUldRMGw3NzZrVnpINUsrUUtxdVF5cGUzRFhGclE5MVoyeEVBY0RPUUZldHpBNTBBeGNJNFFxclkK",
+      "endpoints": [
+        "https://github.com/canerztk8/ekosistem/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

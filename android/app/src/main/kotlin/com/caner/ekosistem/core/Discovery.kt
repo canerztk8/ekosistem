@@ -267,7 +267,7 @@ class Discovery(
         val peer = peers.get(id)
         val device = Device(
             id = id,
-            name = peer?.name ?: name,
+            name = peer?.displayName ?: name,
             platform = peer?.platform ?: platform,
             host = host,
             port = port,

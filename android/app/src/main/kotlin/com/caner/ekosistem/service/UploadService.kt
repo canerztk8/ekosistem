@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.EkosistemApp
 import com.caner.ekosistem.R
 import com.caner.ekosistem.UploadState
@@ -37,20 +38,37 @@ import java.util.UUID
 /**
  * Seçilen dosyaları/metini bir cihaza gönderir. Ön plan servisi olarak çalışır; böylece
  * kullanıcı ekranı kapatsa bile aktarım sürer. İş bitince kendiliğinden durur.
+ * Gönderim, [cancel] ile iptal edilebilir; bu durumda karşı taraftaki yarım dosya da silinir.
  */
 class UploadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @Volatile
+    private var sender: Sender? = null
+
+    /** Henüz gönderici kurulmadan (önbelleğe kopyalama sırasında) istenen iptal. */
+    @Volatile
+    private var cancelRequested = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocale.wrap(newBase))
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_CANCEL) {
+            cancelRequested = true
+            sender?.cancel()
+            return START_NOT_STICKY
+        }
         createChannel()
-        startForegroundCompat(notification("Hazırlanıyor", ongoing = true))
+        startForegroundCompat(notification(getString(R.string.notif_preparing), ongoing = true, 0f))
         val container = (application as EkosistemApp).container
         val host = intent?.getStringExtra(EXTRA_HOST)
         val port = intent?.getIntExtra(EXTRA_PORT, 0) ?: 0
         if (host == null || port == 0) {
-            finishWithError("Hedef cihaz bilgisi eksik")
+            finishWithError(getString(R.string.err_unknown))
             return START_NOT_STICKY
         }
         val fingerprint = intent.getStringExtra(EXTRA_FINGERPRINT)
@@ -62,16 +80,17 @@ class UploadService : Service() {
         val fallbackMime = intent.type
         scope.launch {
             try {
-                val sender = Sender(Https.newClient(fingerprint), InetAddress.getByName(host), port, secret)
+                val s = Sender(Https.newClient(fingerprint), InetAddress.getByName(host), port, secret)
+                sender = s
                 if (uris.isEmpty()) {
-                    val body = text ?: throw SenderException("gönderilecek içerik yok")
-                    updateNotification(target, "Metin gönderiliyor", 0f)
-                    sender.sendClipboard(body)
+                    val body = text ?: throw SenderException("nothing to send")
+                    updateNotification(target, getString(R.string.notif_sending_text), 0f)
+                    s.sendClipboard(body)
                     container.setUpload(UploadState.Done(0, body.length.toLong(), target))
                 } else {
                     val files = uris.map { describe(it, fallbackMime) }
                     try {
-                        val summary = sender.send(files.map { it.outgoing }) { p ->
+                        val summary = s.send(files.map { it.outgoing }) { p ->
                             val fraction = if (p.totalSize > 0) p.totalSent.toFloat() / p.totalSize else 0f
                             container.setUpload(
                                 UploadState.Running(p.fileName, p.fileSent, p.fileSize, p.totalSent, p.totalSize),
@@ -83,18 +102,20 @@ class UploadService : Service() {
                         files.forEach { it.cleanup?.invoke() }
                     }
                 }
-                NotificationManagerCompat.from(this@UploadService).notify(
-                    NOTIF_ID,
-                    notification("Gönderildi: $target", ongoing = false).build(),
-                )
+                notifyDone(getString(R.string.notif_sent, target))
             } catch (e: Exception) {
-                Log.w(TAG, "gönderim başarısız", e)
-                container.setUpload(UploadState.Failed(friendly(e)))
-                NotificationManagerCompat.from(this@UploadService).notify(
-                    NOTIF_ID,
-                    notification("Gönderilemedi: ${friendly(e)}", ongoing = false).build(),
-                )
+                if (e is Sender.Cancelled || cancelRequested) {
+                    Log.i(TAG, "gönderim iptal edildi")
+                    container.setUpload(UploadState.Cancelled)
+                    notifyDone(getString(R.string.notif_cancelled))
+                } else {
+                    Log.w(TAG, "gönderim başarısız", e)
+                    val reason = friendly(e)
+                    container.setUpload(UploadState.Failed(reason))
+                    notifyDone(getString(R.string.notif_failed, reason))
+                }
             }
+            sender = null
             stopSelf()
         }
         return START_NOT_STICKY
@@ -127,10 +148,13 @@ class UploadService : Service() {
             // Bazı sağlayıcılar sorguya izin vermez; varsayılanlarla devam edilir.
         }
         val mime = contentResolver.getType(uri) ?: fallbackMime ?: guessMime(name) ?: "application/octet-stream"
-        if (name.isNullOrBlank()) name = "dosya${mime.substringAfter('/').let { if (it.length in 1..5) ".$it" else "" }}"
-        if (size >= 0) {
-            return Prepared(Outgoing(name, size, mime) { contentResolver.openInputStream(uri) ?: throw java.io.IOException("dosya açılamadı") }, null)
+        if (name.isNullOrBlank()) {
+            name = getString(R.string.file_fallback) + mime.substringAfter('/').let { if (it.length in 1..5) ".$it" else "" }
         }
+        if (size >= 0) {
+            return Prepared(Outgoing(name, size, mime) { contentResolver.openInputStream(uri) ?: throw java.io.IOException("could not open the file") }, null)
+        }
+        // Boyut bilinmiyor: protokol Content-Length istediği için önce önbelleğe kopyalanır.
         val dir = File(cacheDir, "send").apply { mkdirs() }
         val copy = File(dir, UUID.randomUUID().toString())
         var copied = 0L
@@ -138,13 +162,14 @@ class UploadService : Service() {
             copy.outputStream().use { out ->
                 val buf = ByteArray(256 * 1024)
                 while (true) {
+                    if (cancelRequested || sender?.isCancelled == true) throw Sender.Cancelled()
                     val n = input.read(buf)
                     if (n < 0) break
                     out.write(buf, 0, n)
                     copied += n
                 }
             }
-        } ?: throw SenderException("dosya açılamadı")
+        } ?: throw SenderException("could not open the file")
         return Prepared(Outgoing(name, copied, mime) { FileInputStream(copy) }) { copy.delete() }
     }
 
@@ -161,11 +186,11 @@ class UploadService : Service() {
     private fun createChannel() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Dosya aktarımı", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL_ID, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW),
         )
     }
 
-    private fun notification(text: String, ongoing: Boolean): NotificationCompat.Builder =
+    private fun notification(text: String, ongoing: Boolean, fraction: Float): NotificationCompat.Builder =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Ekosistem")
@@ -173,23 +198,51 @@ class UploadService : Service() {
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
             .setOnlyAlertOnce(true)
+            .apply {
+                if (ongoing) setProgress(100, (fraction * 100).toInt(), fraction <= 0f)
+            }
 
     private fun updateNotification(target: String, fileName: String, fraction: Float) {
         if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return
         NotificationManagerCompat.from(this).notify(
             NOTIF_ID,
-            notification("Gönderiliyor: $fileName", ongoing = true)
-                .setProgress(100, (fraction * 100).toInt(), fraction <= 0f)
+            notification(getString(R.string.notif_sending, fileName, (fraction * 100).toInt()), ongoing = true, fraction)
                 .build(),
         )
     }
 
-    private fun friendly(e: Exception): String = when (e) {
-        is SenderException -> e.message ?: "gönderilemedi"
-        is javax.net.ssl.SSLHandshakeException -> "cihaz sertifikası uyuşmuyor; eşleşmeyi yenileyin"
-        is java.net.ConnectException, is java.net.UnknownHostException, is java.net.SocketTimeoutException ->
-            "cihaza bağlanılamadı (kapalı ya da başka ağda)"
-        else -> e.message ?: e.javaClass.simpleName
+    private fun notifyDone(text: String) {
+        NotificationManagerCompat.from(this).notify(
+            NOTIF_ID,
+            notification(text, ongoing = false, 0f).build(),
+        )
+    }
+
+    /** Hata mesajını kullanıcı diline çevirir; çekirdek mesajları İngilizce üretir. */
+    private fun friendly(e: Exception): String = when {
+        e is Sender.Cancelled -> getString(R.string.err_cancelled)
+        e is Sender.Declined -> getString(R.string.err_declined)
+        e is SenderException && e.status == 409 -> getString(R.string.err_declined)
+        e is SenderException && e.status == 401 -> getString(R.string.err_cert)
+        e is java.security.cert.CertificateException || e is javax.net.ssl.SSLHandshakeException -> getString(R.string.err_cert)
+        e is java.net.ConnectException || e is java.net.UnknownHostException || e is java.net.SocketTimeoutException ->
+            getString(R.string.err_connect)
+        e is SenderException -> e.message?.let { localizeCore(it) } ?: getString(R.string.err_unknown)
+        else -> e.message?.let { localizeCore(it) } ?: getString(R.string.err_unknown)
+    }
+
+    /** Çekirdekten gelen bilinen İngilizce mesajları seçili dile çevirir. */
+    private fun localizeCore(message: String): String {
+        val m = message.trim()
+        val pairs = listOf(
+            "the other device declined the transfer" to R.string.err_declined,
+            "no files to send" to R.string.err_unknown,
+        )
+        for ((en, res) in pairs) if (m == en) return getString(res)
+        if (m.startsWith("could not connect")) return getString(R.string.err_connect)
+        // "the other device returned 500: {..." gibi yanıtlar kullanıcı için gürültüdür.
+        if (m.startsWith("the other device returned") || m.startsWith("invalid response")) return m
+        return m
     }
 
     private fun guessMime(name: String?): String? {
@@ -216,6 +269,7 @@ class UploadService : Service() {
         private const val TAG = "Ekosistem.Upload"
         const val CHANNEL_ID = "transfer"
         const val NOTIF_ID = 1
+        private const val ACTION_CANCEL = "com.caner.ekosistem.CANCEL"
         private const val EXTRA_HOST = "host"
         private const val EXTRA_PORT = "port"
         private const val EXTRA_FINGERPRINT = "fp"
@@ -237,6 +291,11 @@ class UploadService : Service() {
                 .putExtra(EXTRA_TEXT, text)
                 .setType(fallbackMime)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        /** Sürmekte olan gönderimi iptal eder. */
+        fun cancel(context: Context) {
+            context.startService(Intent(context, UploadService::class.java).setAction(ACTION_CANCEL))
         }
 
         private fun containerOf(context: Context) = (context.applicationContext as EkosistemApp).container

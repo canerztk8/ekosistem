@@ -45,6 +45,7 @@ internal class Recorder : ReceiveServer.Hooks {
     val pins = LinkedBlockingQueue<Pair<String, String>>()
     val received = LinkedBlockingQueue<Pair<String, List<ReceiveServer.ReceivedFile>>>()
     val clipboards = LinkedBlockingQueue<String>()
+    val failed = LinkedBlockingQueue<Pair<String, String>>()
 
     @Volatile
     var sawProgress = false
@@ -59,6 +60,10 @@ internal class Recorder : ReceiveServer.Hooks {
 
     override fun onClipboard(peerName: String, text: String) {
         clipboards.add("$peerName:$text")
+    }
+
+    override fun onFailed(peerName: String, fileName: String) {
+        failed.add(peerName to fileName)
     }
 
     override fun onProgress(peerName: String, fileName: String, received: Long, size: Long) {

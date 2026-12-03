@@ -17,6 +17,9 @@ pub struct Peer {
     /// İki yön için ortak sır (Bearer).
     pub secret: String,
     pub paired_at: u64,
+    /// Kullanıcının bu cihaza verdiği ad; boşsa cihazın kendi adı gösterilir.
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -34,7 +37,17 @@ impl Peer {
             fingerprint: String::new(),
             secret: String::new(),
             paired_at: 0,
+            alias: None,
         }
+    }
+
+    /// Arayüzde gösterilecek ad: varsa takma ad, yoksa cihazın bildirdiği ad.
+    pub fn display_name(&self) -> &str {
+        self.alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(&self.name)
     }
 }
 
@@ -89,6 +102,20 @@ impl PeerStore {
     pub fn remove(&self, id: &str) -> Result<()> {
         let mut guard = self.peers.write().unwrap();
         guard.retain(|p| p.id != id);
+        self.save(&guard)
+    }
+
+    /// Cihaza kullanıcı adı verir; boş ad takma adı kaldırır.
+    pub fn rename(&self, id: &str, alias: &str) -> Result<()> {
+        let alias = alias.trim();
+        if alias.chars().count() > 32 {
+            anyhow::bail!("name must be at most 32 characters");
+        }
+        let mut guard = self.peers.write().unwrap();
+        let Some(peer) = guard.iter_mut().find(|p| p.id == id) else {
+            anyhow::bail!("device is not paired");
+        };
+        peer.alias = (!alias.is_empty()).then(|| alias.to_string());
         self.save(&guard)
     }
 

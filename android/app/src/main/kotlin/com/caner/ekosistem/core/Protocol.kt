@@ -20,7 +20,13 @@ data class Peer(
     val fingerprint: String,
     val secret: String,
     val pairedAt: Long,
+    /** Kullanıcının bu cihaza verdiği ad; null ya da boşsa cihazın bildirdiği ad gösterilir. */
+    val alias: String? = null,
 ) {
+    /** Arayüzde gösterilecek ad: varsa takma ad, yoksa cihazın bildirdiği ad. */
+    val displayName: String
+        get() = alias?.trim()?.takeIf { it.isNotEmpty() } ?: name
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
@@ -28,6 +34,7 @@ data class Peer(
         .put("fingerprint", fingerprint)
         .put("secret", secret)
         .put("pairedAt", pairedAt)
+        .put("alias", alias ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject): Peer? {
@@ -36,11 +43,12 @@ data class Peer(
             if (id.isEmpty() || secret.isEmpty()) return null
             return Peer(
                 id = id,
-                name = o.optString("name", "Bilinmeyen"),
+                name = o.optString("name", "Unknown"),
                 platform = o.optString("platform", ""),
                 fingerprint = o.optString("fingerprint", ""),
                 secret = secret,
                 pairedAt = o.optLong("pairedAt", 0L),
+                alias = o.optString("alias", "").takeIf { it.isNotEmpty() },
             )
         }
     }
@@ -73,7 +81,7 @@ data class DeviceInfo(
     companion object {
         fun fromJson(o: JSONObject) = DeviceInfo(
             id = o.optString("id", ""),
-            name = o.optString("name", "Bilinmeyen"),
+            name = o.optString("name", "Unknown"),
             platform = o.optString("platform", ""),
             version = o.optInt("version", 1),
             paired = o.optBoolean("paired", false),
@@ -87,7 +95,7 @@ data class PairResult(val peer: Peer, val remoteCertFp: String) {
         fun fromJson(o: JSONObject): PairResult {
             val peer = Peer(
                 id = o.getString("id"),
-                name = o.optString("name", "Bilinmeyen"),
+                name = o.optString("name", "Unknown"),
                 platform = o.optString("platform", ""),
                 fingerprint = o.optString("certFp", ""),
                 secret = o.getString("secret"),
@@ -130,7 +138,7 @@ data class UdpHello(
             if (id.isEmpty() || port !in 1..65535) return null
             return UdpHello(
                 id = id,
-                name = o.optString("name", "Bilinmeyen"),
+                name = o.optString("name", "Unknown"),
                 platform = o.optString("platform", ""),
                 port = port,
                 reply = o.optBoolean("reply", false),

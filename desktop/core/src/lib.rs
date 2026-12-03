@@ -18,7 +18,10 @@ pub use peers::{Peer, PeerStore};
 pub use protocol::{FileDesc, PROTOCOL_VERSION};
 pub use server::{bind_listener, serve, ApiError, Core, UiHooks};
 pub use settings::{Settings, SettingsData};
-pub use transfer::ReceivedFile;
+pub use transfer::{CancelFlag, Cancelled, ReceivedFile};
+
+/// Kullanıcı arayüzünün dilleri; `en` varsayılan, `tr` seçenek.
+pub const LANGUAGES: [&str; 2] = ["en", "tr"];
 
 pub const PLATFORM: &str = "windows";
 

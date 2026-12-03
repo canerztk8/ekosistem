@@ -22,3 +22,7 @@ android/captures/
 Thumbs.db
 # Runtime data
 *.log
+# Release secrets (never commit; back these up elsewhere)
+android/keystore.properties
+android/keystore/
+desktop/.keys/

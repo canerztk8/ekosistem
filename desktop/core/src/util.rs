@@ -44,7 +44,7 @@ pub fn sanitize_file_name(name: &str) -> String {
         .collect();
     out = out.trim().trim_matches('.').to_string();
     if out.is_empty() {
-        out = "dosya".to_string();
+        out = "file".to_string();
     }
     let stem: String = Path::new(&out)
         .file_stem()
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(sanitize_file_name("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_file_name("a:b?*c.txt"), "a_b__c.txt");
         assert_eq!(sanitize_file_name("klasor\\ad: ile?.jpg"), "ad_ ile_.jpg");
-        assert_eq!(sanitize_file_name("  ...  "), "dosya");
+        assert_eq!(sanitize_file_name("  ...  "), "file");
         assert_eq!(sanitize_file_name("CON.txt"), "_CON.txt");
     }
 

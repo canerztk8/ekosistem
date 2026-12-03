@@ -20,6 +20,8 @@ pub struct SettingsData {
     pub ask_before_accept: bool,
     /// Elle eklenen cihaz adresleri (`ip` ya da `ip:port`); keşif çalışmazsa yedek.
     pub static_addresses: Vec<String>,
+    /// Arayüz dili (`en` varsayılan, `tr` Türkçe).
+    pub language: String,
 }
 
 impl SettingsData {
@@ -39,6 +41,18 @@ impl Default for SettingsData {
             autostart: true,
             ask_before_accept: false,
             static_addresses: Vec::new(),
+            language: "en".to_string(),
+        }
+    }
+}
+
+impl SettingsData {
+    /// Kayıtlı dil geçersizse varsayılana döner.
+    pub fn language(&self) -> &'static str {
+        if self.language == "tr" {
+            "tr"
+        } else {
+            "en"
         }
     }
 }

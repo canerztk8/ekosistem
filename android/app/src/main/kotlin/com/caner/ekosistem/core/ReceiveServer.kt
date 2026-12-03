@@ -34,6 +34,9 @@ class ReceiveServer private constructor(
         fun onReceived(peerName: String, files: List<ReceivedFile>) {}
         fun onClipboard(peerName: String, text: String) {}
         fun onProgress(peerName: String, fileName: String, received: Long, size: Long) {}
+
+        /** Bir dosya alınamadı (karşı taraf iptal etti ya da bağlantı koptu); yarım dosya silinir. */
+        fun onFailed(peerName: String, fileName: String) {}
     }
 
     object NoHooks : Hooks
@@ -90,7 +93,7 @@ class ReceiveServer private constructor(
             path == "/v1/pair/start" && m == Method.POST -> pairStart(readJson(session))
             path == "/v1/pair" && m == Method.POST -> pair(readJson(session))
             else -> {
-                val peer = authenticate(session) ?: throw ApiError(401, "unauthorized", "eşleşmiş cihaz değil")
+                val peer = authenticate(session) ?: throw ApiError(401, "unauthorized", "not a paired device")
                 authorized(session, path, peer)
             }
         }
@@ -190,9 +193,9 @@ class ReceiveServer private constructor(
     }
 
     private fun validatePeerFields(id: String, name: String, platform: String) {
-        if (id.isBlank() || id.length > 64) throw ApiError(400, "badRequest", "geçersiz id")
-        if (name.isBlank() || name.codePointCount(0, name.length) > 32) throw ApiError(400, "badRequest", "geçersiz ad")
-        if (platform.isBlank() || platform.length > 16) throw ApiError(400, "badRequest", "geçersiz platform")
+        if (id.isBlank() || id.length > 64) throw ApiError(400, "badRequest", "invalid id")
+        if (name.isBlank() || name.codePointCount(0, name.length) > 32) throw ApiError(400, "badRequest", "invalid name")
+        if (platform.isBlank() || platform.length > 16) throw ApiError(400, "badRequest", "invalid platform")
     }
 
     private fun authenticate(session: IHTTPSession): Peer? {
@@ -204,13 +207,13 @@ class ReceiveServer private constructor(
     // ---- aktarım ----
 
     private fun prepare(peer: Peer, req: JSONObject): Response {
-        val arr = req.optJSONArray("files") ?: throw ApiError(400, "badRequest", "dosya listesi yok")
+        val arr = req.optJSONArray("files") ?: throw ApiError(400, "badRequest", "missing file list")
         if (arr.length() == 0 || arr.length() > Protocol.MAX_FILES_PER_TRANSFER) {
-            throw ApiError(400, "badRequest", "dosya sayısı geçersiz")
+            throw ApiError(400, "badRequest", "invalid file count")
         }
         val files = (0 until arr.length()).map { i ->
-            val f = FileInfo.fromJson(arr.optJSONObject(i) ?: throw ApiError(400, "badRequest", "dosya bilgisi geçersiz"))
-            if (!FILE_ID.matches(f.id) || f.name.isBlank()) throw ApiError(400, "badRequest", "dosya bilgisi geçersiz")
+            val f = FileInfo.fromJson(arr.optJSONObject(i) ?: throw ApiError(400, "badRequest", "invalid file info"))
+            if (!FILE_ID.matches(f.id) || f.name.isBlank()) throw ApiError(400, "badRequest", "invalid file info")
             f.copy(name = Util.sanitizeFileName(f.name))
         }
         purgeStale()
@@ -220,12 +223,12 @@ class ReceiveServer private constructor(
     }
 
     private fun putFile(peer: Peer, tid: String, fid: String, session: IHTTPSession): Response {
-        val t = transfers[tid] ?: throw ApiError(404, "notFound", "aktarım yok")
-        val desc = t.files.firstOrNull { it.id == fid } ?: throw ApiError(404, "notFound", "dosya yok")
+        val t = transfers[tid] ?: throw ApiError(404, "notFound", "no such transfer")
+        val desc = t.files.firstOrNull { it.id == fid } ?: throw ApiError(404, "notFound", "no such file")
         val declared = session.headers["content-length"]?.trim()?.toLongOrNull() ?: -1L
         if (declared < 0 && !session.headers["connection"].equals("close", ignoreCase = true)) {
             // Boyutu bilinmeyen gövde keep-alive bağlantıda güvenle okunamaz.
-            throw ApiError(411, "lengthRequired", "content-length gerekli")
+            throw ApiError(411, "lengthRequired", "content-length required")
         }
         // Aynı dosya yeniden gönderiliyorsa (özet uyuşmazlığı) önceki kopyayı kaldır.
         t.sinks.remove(fid)?.let { prev ->
@@ -235,7 +238,7 @@ class ReceiveServer private constructor(
         val sink = try {
             sinks.create(desc.name, desc.mime, desc.size)
         } catch (e: Exception) {
-            throw ApiError(500, "internal", "dosya oluşturulamadı: ${e.message}")
+            throw ApiError(500, "internal", "could not create the file: ${e.message}")
         }
         try {
             val sha = copy(session.inputStream, declared, sink) { done -> hooks.onProgress(peer.name, desc.name, done, desc.size) }
@@ -245,7 +248,8 @@ class ReceiveServer private constructor(
             return json(200, JSONObject().put("sha256", sha))
         } catch (e: Exception) {
             sink.delete()
-            throw ApiError(500, "internal", "dosya alınamadı: ${e.message}")
+            hooks.onFailed(peer.name, desc.name)
+            throw ApiError(500, "internal", "could not receive the file: ${e.message}")
         }
     }
 
@@ -275,34 +279,40 @@ class ReceiveServer private constructor(
         }
         out.flush()
         sink.written = total
-        if (declared >= 0 && total != declared) throw IOException("boyut uyuşmuyor ($total / $declared)")
+        if (declared >= 0 && total != declared) throw IOException("size mismatch ($total / $declared)")
         onProgress(total)
         return Util.hex(digest.digest())
     }
 
     private fun done(peer: Peer, tid: String): Response {
-        val t = transfers.remove(tid) ?: throw ApiError(404, "notFound", "aktarım yok")
+        val t = transfers.remove(tid) ?: throw ApiError(404, "notFound", "no such transfer")
         val files = t.files.mapNotNull { f -> t.received[f.id] }
         hooks.onReceived(peer.name, files)
         return json(200, JSONObject().put("ok", true))
     }
 
     private fun cancel(peer: Peer, tid: String): Response {
-        val t = transfers.remove(tid) ?: throw ApiError(404, "notFound", "aktarım yok")
-        t.sinks.values.forEach { runCatching { it.delete() } }
+        val t = transfers.remove(tid) ?: throw ApiError(404, "notFound", "no such transfer")
+        discard(peer, t)
         return json(200, JSONObject().put("ok", true))
+    }
+
+    /** Aktarımın henüz tamamlanmamış dosyalarını siler ve arayüze bildirir. */
+    private fun discard(peer: Peer, t: Transfer) {
+        t.sinks.values.forEach { runCatching { it.delete() } }
+        t.files.filter { !t.received.containsKey(it.id) }.forEach { hooks.onFailed(peer.name, it.name) }
     }
 
     private fun purgeStale() {
         val cutoff = now() - STALE_TRANSFER_MS
         transfers.entries.filter { it.value.createdAt < cutoff }.forEach { e ->
-            if (transfers.remove(e.key, e.value)) e.value.sinks.values.forEach { runCatching { it.delete() } }
+            if (transfers.remove(e.key, e.value)) discard(e.value.peer, e.value)
         }
     }
 
     private fun clipboard(peer: Peer, req: JSONObject): Response {
         val text = req.optString("text")
-        if (text.codePointCount(0, text.length) > 100_000) throw ApiError(400, "badRequest", "metin çok uzun")
+        if (text.codePointCount(0, text.length) > 100_000) throw ApiError(400, "badRequest", "text is too long")
         hooks.onClipboard(peer.name, text)
         return json(200, JSONObject().put("ok", true))
     }
@@ -311,8 +321,8 @@ class ReceiveServer private constructor(
 
     private fun readJson(session: IHTTPSession): JSONObject {
         val length = session.headers["content-length"]?.trim()?.toIntOrNull()
-            ?: throw ApiError(400, "badRequest", "content-length yok")
-        if (length < 0 || length > MAX_BODY_BYTES) throw ApiError(400, "badRequest", "gövde çok büyük")
+            ?: throw ApiError(400, "badRequest", "missing content-length")
+        if (length < 0 || length > MAX_BODY_BYTES) throw ApiError(400, "badRequest", "body too large")
         val bytes = ByteArray(length)
         var off = 0
         while (off < length) {
@@ -320,11 +330,11 @@ class ReceiveServer private constructor(
             if (n < 0) break
             off += n
         }
-        if (off != length) throw ApiError(400, "badRequest", "gövde eksik")
+        if (off != length) throw ApiError(400, "badRequest", "incomplete body")
         return try {
             JSONObject(String(bytes, Charsets.UTF_8))
         } catch (e: Exception) {
-            throw ApiError(400, "badRequest", "geçersiz json")
+            throw ApiError(400, "badRequest", "invalid json")
         }
     }
 

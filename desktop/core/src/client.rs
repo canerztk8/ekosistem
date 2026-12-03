@@ -1,9 +1,12 @@
 //! Eşleşmiş bir cihaza dosya gönderen HTTPS istemcisi (sertifika sabitlemeli).
+//!
+//! Kullanıcıya gösterilebilecek mesajlar İngilizce (varsayılan dil); arayüz katmanı
+//! gerekirse kendi diline çevirir.
 
 use crate::protocol::*;
 use crate::transfer::{hasher_digest, new_shared_hasher, HashingReader};
 use crate::util::sha256_hex;
-use crate::{Identity, Peer};
+use crate::{CancelFlag, Cancelled, Identity, Peer};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::{Client as HttpClient, Method, StatusCode};
@@ -21,7 +24,7 @@ pub struct Declined;
 
 impl std::fmt::Display for Declined {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("karşı cihaz aktarımı reddetti")
+        f.write_str("the other device declined the transfer")
     }
 }
 
@@ -56,7 +59,7 @@ impl OutgoingFile {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "dosya".to_string());
+            .unwrap_or_else(|| "file".to_string());
         Self {
             path: path.to_path_buf(),
             name,
@@ -186,7 +189,7 @@ impl Client {
             .build()?;
         Ok(Self {
             http,
-            base: format!("https://{addr}:{port}"),
+            base: format!("https://{}:{port}", Self::host_for_url(addr)),
             peer: Peer::empty(),
         })
     }
@@ -195,9 +198,24 @@ impl Client {
         format!("{}{path}", self.base)
     }
 
+    /// URL içinde kullanılacak adres; IPv6 köşeli parantezle yazılır. Parantezsiz
+    /// biçim (`https://fe80::1:43110`) geçersiz bir URL'dir ve istek kurulurken hata verir.
+    pub fn host_for_url(addr: IpAddr) -> String {
+        match addr {
+            IpAddr::V6(a) => {
+                let s = a.to_string();
+                // Bölge kimliği (fe80::1%12) URL'de gösterilmez.
+                format!("[{}]", s.split('%').next().unwrap_or(&s))
+            }
+            IpAddr::V4(_) => addr.to_string(),
+        }
+    }
+
     fn friendly(e: reqwest::Error) -> anyhow::Error {
         if e.is_connect() {
-            anyhow!("cihaza bağlanılamadı (kapalı, başka ağda ya da sertifikası değişmiş): {e}")
+            anyhow!(
+                "could not connect to the device (it is off, on another network, or its certificate changed): {e}"
+            )
         } else {
             anyhow!("{e}")
         }
@@ -223,9 +241,9 @@ impl Client {
             return Err(anyhow!(Declined));
         }
         if !status.is_success() {
-            bail!("karşı cihaz {} döndürdü: {text}", status.as_u16());
+            bail!("the other device returned {}: {text}", status.as_u16());
         }
-        serde_json::from_str(&text).with_context(|| format!("geçersiz yanıt: {text}"))
+        serde_json::from_str(&text).with_context(|| format!("invalid response: {text}"))
     }
 
     pub async fn info(&self, my_id: &str) -> Result<InfoResponse> {
@@ -280,6 +298,7 @@ impl Client {
         file_id: &str,
         file: &OutgoingFile,
         on_progress: Option<Box<dyn FnMut(u64) + Send>>,
+        cancel: &CancelFlag,
     ) -> Result<(String, String)> {
         let len = tokio::fs::metadata(&file.path).await?.len();
         let (hasher, read) = new_shared_hasher();
@@ -288,7 +307,8 @@ impl Client {
             hasher.clone(),
             read.clone(),
             on_progress,
-        );
+        )
+        .with_cancel(cancel.clone());
         let stream = tokio_util::io::ReaderStream::with_capacity(reader, 256 * 1024);
         let resp = self
             .http
@@ -300,11 +320,27 @@ impl Client {
             .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await
-            .map_err(Self::friendly)?;
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    anyhow!(Cancelled)
+                } else {
+                    Self::friendly(e)
+                }
+            })?;
         let status = resp.status();
-        let text = resp.text().await.map_err(Self::friendly)?;
+        let text = resp.text().await.map_err(|e| {
+            if cancel.is_cancelled() {
+                anyhow!(Cancelled)
+            } else {
+                Self::friendly(e)
+            }
+        })?;
         if !status.is_success() {
-            bail!("'{}' gönderilemedi ({}): {text}", file.name, status.as_u16());
+            bail!(
+                "'{}' could not be sent ({}): {text}",
+                file.name,
+                status.as_u16()
+            );
         }
         let parsed: PutResponse = serde_json::from_str(&text)?;
         let mine = hasher_digest(&hasher);
@@ -317,16 +353,28 @@ impl Client {
         files: &[OutgoingFile],
         on_progress: impl FnMut(SendProgress) + Send + 'static,
     ) -> Result<SendSummary> {
+        self.send_files_cancellable(files, CancelFlag::default(), on_progress)
+            .await
+    }
+
+    /// [`Self::send_files`] ile aynı; `cancel` kalkınca akış kesilir ve alan taraftan
+    /// yarım dosyaları silmesi istenir.
+    pub async fn send_files_cancellable(
+        &self,
+        files: &[OutgoingFile],
+        cancel: CancelFlag,
+        on_progress: impl FnMut(SendProgress) + Send + 'static,
+    ) -> Result<SendSummary> {
         if files.is_empty() {
-            bail!("gönderilecek dosya yok");
+            bail!("no files to send");
         }
         let mut descs = Vec::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
             let meta = tokio::fs::metadata(&f.path)
                 .await
-                .with_context(|| format!("{} okunamadı", f.path.display()))?;
+                .with_context(|| format!("{} could not be read", f.path.display()))?;
             if !meta.is_file() {
-                bail!("{} bir dosya değil", f.path.display());
+                bail!("{} is not a file", f.path.display());
             }
             descs.push(FileDesc {
                 id: format!("f{i}"),
@@ -348,61 +396,59 @@ impl Client {
             return Err(anyhow!(Declined));
         }
         let tid = prep.transfer_id;
+        let result = self
+            .send_prepared(&tid, files, &descs, &cancel, on_progress)
+            .await;
+        if result.is_err() {
+            // Yarım ya da tamamlanmış dosyalar karşı tarafta kalmasın.
+            let _ = self.cancel(&tid).await;
+        }
+        result
+    }
+
+    async fn send_prepared(
+        &self,
+        tid: &str,
+        files: &[OutgoingFile],
+        descs: &[FileDesc],
+        cancel: &CancelFlag,
+        on_progress: impl FnMut(SendProgress) + Send + 'static,
+    ) -> Result<SendSummary> {
         let total_size: u64 = descs.iter().map(|d| d.size).sum();
         let mut total_sent: u64 = 0;
         // Gövde akışı 'static olmalı; bu yüzden çağrı paylaşılıp her dosya için ayrı kapanış kurulur.
-        let on_progress = Arc::new(std::sync::Mutex::new(on_progress));
+        let on_progress: ProgressCallback = Arc::new(std::sync::Mutex::new(on_progress));
         let mut names = Vec::with_capacity(files.len());
         for (i, (desc, file)) in descs.iter().zip(files).enumerate() {
-            let (name, size, count, base) = (desc.name.clone(), desc.size, files.len(), total_sent);
-            let report = {
-                let on_progress = on_progress.clone();
-                move |n: u64| {
-                    if let Ok(mut cb) = on_progress.lock() {
-                        cb(SendProgress {
-                            file_index: i,
-                            file_count: count,
-                            file_name: name.clone(),
-                            file_sent: n,
-                            file_size: size,
-                            total_sent: base + n,
-                            total_size,
-                        });
-                    }
-                }
+            cancel.check()?;
+            let report = || {
+                progress_reporter(
+                    &on_progress,
+                    i,
+                    &desc.name,
+                    desc.size,
+                    files.len(),
+                    total_sent,
+                    total_size,
+                )
             };
             let (remote, mine) = self
-                .put_file(&tid, &desc.id, file, Some(Box::new(report)))
+                .put_file(tid, &desc.id, file, Some(report()), cancel)
                 .await?;
             if !remote.eq_ignore_ascii_case(&mine) {
                 log::warn!("'{}' özeti uyuşmadı, yeniden deneniyor", desc.name);
-                let (name, size, count, base) =
-                    (desc.name.clone(), desc.size, files.len(), total_sent);
-                let report = {
-                    let on_progress = on_progress.clone();
-                    move |n: u64| {
-                        if let Ok(mut cb) = on_progress.lock() {
-                            cb(SendProgress {
-                                file_index: i,
-                                file_count: count,
-                                file_name: name.clone(),
-                                file_sent: n,
-                                file_size: size,
-                                total_sent: base + n,
-                                total_size,
-                            });
-                        }
-                    }
-                };
+                cancel.check()?;
                 let (remote, mine) = self
-                    .put_file(&tid, &desc.id, file, Some(Box::new(report)))
+                    .put_file(tid, &desc.id, file, Some(report()), cancel)
                     .await?;
                 if !remote.eq_ignore_ascii_case(&mine) {
-                    let _ = self.cancel(&tid).await;
-                    bail!("'{}' karşı tarafa bozuk ulaştı; aktarım iptal edildi", desc.name);
+                    bail!(
+                        "'{}' arrived corrupted on the other device; the transfer was cancelled",
+                        desc.name
+                    );
                 }
             }
-            total_sent += size;
+            total_sent += desc.size;
             names.push(desc.name.clone());
         }
         let _: serde_json::Value = self
@@ -440,5 +486,50 @@ impl Client {
             )
             .await?;
         Ok(())
+    }
+}
+
+type ProgressCallback = Arc<std::sync::Mutex<dyn FnMut(SendProgress) + Send>>;
+
+/// Bir dosyanın okunan bayt sayısını toplam ilerlemeye çevirir.
+fn progress_reporter(
+    on_progress: &ProgressCallback,
+    index: usize,
+    name: &str,
+    size: u64,
+    count: usize,
+    base: u64,
+    total_size: u64,
+) -> Box<dyn FnMut(u64) + Send> {
+    let on_progress = on_progress.clone();
+    let name = name.to_string();
+    Box::new(move |n: u64| {
+        if let Ok(mut cb) = on_progress.lock() {
+            cb(SendProgress {
+                file_index: index,
+                file_count: count,
+                file_name: name.clone(),
+                file_sent: n,
+                file_size: size,
+                total_sent: base + n,
+                total_size,
+            });
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_addresses_are_bracketed_in_urls() {
+        // Parantezsiz IPv6 URL'i geçersizdir; istek "builder error" ile kurulamadan kalıyordu.
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        let url = format!("https://{}:43110/v1/info", Client::host_for_url(v6));
+        assert!(reqwest::Url::parse(&url).is_ok(), "{url}");
+        assert_eq!(Client::host_for_url(v6), "[fe80::1]");
+        let v4: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(Client::host_for_url(v4), "192.168.1.20");
     }
 }

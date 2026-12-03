@@ -1,5 +1,126 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Ekosistem</string>
-    <string name="share_label">Ekosistem ile gönder</string>
+    <string name="share_label">Send with Ekosistem</string>
+
+    <!-- Main screen -->
+    <string name="add_ip">Add IP</string>
+    <string name="language">Language</string>
+    <string name="language_system">System default</string>
+    <string name="searching_devices">Searching the network for devices… Keep the Ekosistem window open on the computer.</string>
+    <string name="section_devices">Devices</string>
+    <string name="section_received">Received in this session</string>
+    <string name="no_received">No files received yet.</string>
+    <string name="share_hint">To send something, choose Share → Ekosistem in any app.</string>
+    <string name="receiver_on">Receiver on</string>
+    <string name="receiver_off">Receiver off</string>
+    <string name="receiver_on_hint">While this screen is open you can receive files from the computer. Open the Ekosistem window on the computer and pick this phone.</string>
+    <string name="receiver_off_hint">When the screen is off the phone does not listen; battery use drops to zero.</string>
+    <string name="computer_label">Computer</string>
+    <string name="phone_label">Phone</string>
+    <string name="device_label">Device</string>
+    <string name="paired_badge">Paired</string>
+    <string name="unpair">Unpair</string>
+    <string name="pair">Pair</string>
+    <string name="rename">Rename</string>
+    <string name="open">Open</string>
+    <string name="share">Share</string>
+    <string name="delete">Delete</string>
+    <string name="saved_to">Saved to %1$s</string>
+    <string name="received_at">Received %1$s</string>
+    <string name="delete_confirm">Delete \'%1$s\'?</string>
+    <string name="deleted">\'%1$s\' deleted</string>
+    <string name="delete_failed">Could not delete the file</string>
+    <string name="no_app_to_open">No app can open this file</string>
+    <string name="manually_added">Manually added addresses</string>
+    <string name="remove">Remove</string>
+    <string name="device_name_title">Device name</string>
+    <string name="name">Name</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="ok">OK</string>
+    <string name="device_name_saved">Device name saved (used the next time the app opens)</string>
+    <string name="receiver_failed">Could not start the receiver: %1$s</string>
+    <string name="paired_with">Paired with %1$s</string>
+    <string name="received_one">%1$s: \'%2$s\' received</string>
+    <string name="received_many">%1$s: %2$d files received</string>
+    <string name="clipboard_received">%1$s sent text to the clipboard</string>
+    <string name="renamed">Device renamed</string>
+    <string name="rename_title">Rename device</string>
+    <string name="rename_hint">This name is shown only on this phone. Leave it empty to use the name the device reports.</string>
+    <string name="more">More</string>
+
+    <!-- Pairing -->
+    <string name="pair_request_title">Pairing request</string>
+    <string name="pair_request_text">\'%1$s\' wants to pair with this phone.</string>
+    <string name="pair_request_hint">Enter this code in the code box on the other device:</string>
+    <string name="pair_title">Pair with %1$s</string>
+    <string name="pair_requesting">Requesting a code from the other device…</string>
+    <string name="pair_enter_code">Enter the 6-digit code shown on %1$s</string>
+    <string name="pair_start_failed">Could not start pairing: %1$s</string>
+    <string name="code">Code</string>
+    <string name="wrong_code">Wrong code, or it expired</string>
+    <string name="pair_failed">Pairing failed: %1$s</string>
+
+    <!-- Add address -->
+    <string name="add_address_title">Add device address</string>
+    <string name="add_address_hint">Enter the address shown in the Ekosistem window on the computer.</string>
+    <string name="address">IP:port</string>
+    <string name="address_example">Example: 192.168.1.20:43110</string>
+    <string name="add">Add</string>
+
+    <!-- Share screen -->
+    <string name="send_one">Send \'%1$s\'</string>
+    <string name="send_many">Send %1$d files</string>
+    <string name="send_text">Send text</string>
+    <string name="refresh">Refresh</string>
+    <string name="preparing">Preparing…</string>
+    <string name="sending">Sending: %1$s</string>
+    <string name="send_failed">Could not send: %1$s</string>
+    <string name="retry">Retry</string>
+    <string name="close">Close</string>
+    <string name="sent">Sent ✓</string>
+    <string name="cancelled">Cancelled</string>
+    <string name="cancel_transfer">Cancel transfer</string>
+    <string name="who">Which device?</string>
+    <string name="searching">Searching for devices… Open the Ekosistem window on the computer.</string>
+    <string name="will_pair">will pair</string>
+    <string name="file_fallback">file</string>
+    <string name="file_progress">%1$d%% · %2$s / %3$s</string>
+    <string name="percent">%1$d%%</string>
+    <string name="transfer_speed">%1$s/s</string>
+    <string name="remaining">%1$s left</string>
+    <string name="duration_seconds">%1$d s</string>
+    <string name="duration_minutes">%1$d min</string>
+    <string name="duration_hours_minutes">%1$d h %2$d min</string>
+
+    <!-- Updates -->
+    <string name="update_check">Check for updates</string>
+    <string name="update_auto">Check automatically</string>
+    <string name="update_checking">Checking…</string>
+    <string name="update_available">Version %1$s available</string>
+    <string name="update_notes_title">What\'s new</string>
+    <string name="update_install">Update</string>
+    <string name="update_later">Later</string>
+    <string name="update_downloading">Downloading update</string>
+    <string name="update_none">You have the latest version</string>
+    <string name="update_allow_unknown">Allow Ekosistem to install apps from unknown sources, then tap Update again.</string>
+    <string name="update_failed_network">Could not download the update. Check your internet connection and try again.</string>
+    <string name="update_failed_checksum">The downloaded file did not verify. Please try again.</string>
+
+    <!-- Errors -->
+    <string name="err_cert">The device certificate does not match; pair again</string>
+    <string name="err_connect">Could not connect to the device (it is off or on another network)</string>
+    <string name="err_declined">The other device declined the transfer</string>
+    <string name="err_cancelled">Transfer cancelled</string>
+    <string name="err_unknown">Something went wrong</string>
+
+    <!-- Upload service notifications -->
+    <string name="notif_preparing">Preparing</string>
+    <string name="notif_sending_text">Sending text</string>
+    <string name="notif_sending">Sending: %1$s · %2$d%%</string>
+    <string name="notif_sent">Sent to %1$s</string>
+    <string name="notif_failed">Could not send: %1$s</string>
+    <string name="notif_cancelled">Transfer cancelled</string>
+    <string name="channel_name">File transfer</string>
 </resources>

@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ekosistem</string>
+    <string name="share_label">Ekosistem ile gönder</string>
+
+    <!-- Ana ekran -->
+    <string name="add_ip">IP ekle</string>
+    <string name="language">Dil</string>
+    <string name="language_system">Sistem varsayılanı</string>
+    <string name="searching_devices">Ağda cihaz aranıyor… Bilgisayarda Ekosistem penceresini açık tutun.</string>
+    <string name="section_devices">Cihazlar</string>
+    <string name="section_received">Bu oturumda alınanlar</string>
+    <string name="no_received">Henüz dosya alınmadı.</string>
+    <string name="share_hint">Göndermek için: herhangi bir uygulamada Paylaş → Ekosistem\'ı seçin.</string>
+    <string name="receiver_on">Alıcı açık</string>
+    <string name="receiver_off">Alıcı kapalı</string>
+    <string name="receiver_on_hint">Bu ekran açıkken bilgisayardan dosya alabilirsiniz. Bilgisayarda Ekosistem penceresini açıp bu telefonu seçin.</string>
+    <string name="receiver_off_hint">Ekran kapandığında telefon dinlemez; pil tüketimi sıfıra iner.</string>
+    <string name="computer_label">Bilgisayar</string>
+    <string name="phone_label">Telefon</string>
+    <string name="device_label">Cihaz</string>
+    <string name="paired_badge">Eşleşmiş</string>
+    <string name="unpair">Eşleşmeyi kaldır</string>
+    <string name="pair">Eşleştir</string>
+    <string name="rename">Yeniden adlandır</string>
+    <string name="open">Aç</string>
+    <string name="share">Paylaş</string>
+    <string name="delete">Sil</string>
+    <string name="saved_to">%1$s klasörüne kaydedildi</string>
+    <string name="received_at">%1$s zamanında alındı</string>
+    <string name="delete_confirm">\'%1$s\' silinsin mi?</string>
+    <string name="deleted">\'%1$s\' silindi</string>
+    <string name="delete_failed">Dosya silinemedi</string>
+    <string name="no_app_to_open">Bu dosyayı açan uygulama yok</string>
+    <string name="manually_added">Elle eklenen adresler</string>
+    <string name="remove">Kaldır</string>
+    <string name="device_name_title">Cihaz adı</string>
+    <string name="name">Ad</string>
+    <string name="save">Kaydet</string>
+    <string name="cancel">İptal</string>
+    <string name="ok">Tamam</string>
+    <string name="device_name_saved">Cihaz adı kaydedildi (uygulama yeniden açıldığında kullanılır)</string>
+    <string name="receiver_failed">Alıcı başlatılamadı: %1$s</string>
+    <string name="paired_with">%1$s ile eşleşildi</string>
+    <string name="received_one">%1$s: \'%2$s\' alındı</string>
+    <string name="received_many">%1$s: %2$d dosya alındı</string>
+    <string name="clipboard_received">%1$s panoya metin gönderdi</string>
+    <string name="renamed">Cihaz yeniden adlandırıldı</string>
+    <string name="rename_title">Cihazı yeniden adlandır</string>
+    <string name="rename_hint">Bu ad yalnızca bu telefonda gösterilir. Boş bırakılırsa cihazın bildirdiği ad kullanılır.</string>
+    <string name="more">Diğer</string>
+
+    <!-- Eşleşme -->
+    <string name="pair_request_title">Eşleşme isteği</string>
+    <string name="pair_request_text">\'%1$s\' bu telefonla eşleşmek istiyor.</string>
+    <string name="pair_request_hint">Karşı cihazdaki kod kutusuna şunu girin:</string>
+    <string name="pair_title">%1$s ile eşleş</string>
+    <string name="pair_requesting">Karşı cihazdan kod isteniyor…</string>
+    <string name="pair_enter_code">%1$s ekranında görünen 6 haneli kodu girin</string>
+    <string name="pair_start_failed">Eşleşme başlatılamadı: %1$s</string>
+    <string name="code">Kod</string>
+    <string name="wrong_code">Kod yanlış ya da süresi doldu</string>
+    <string name="pair_failed">Eşleşme başarısız: %1$s</string>
+
+    <!-- Adres ekleme -->
+    <string name="add_address_title">Cihaz adresi ekle</string>
+    <string name="add_address_hint">Bilgisayarın Ekosistem penceresinde yazan adresi girin.</string>
+    <string name="address">IP:kapı</string>
+    <string name="address_example">Örnek: 192.168.1.20:43110</string>
+    <string name="add">Ekle</string>
+
+    <!-- Paylaş ekranı -->
+    <string name="send_one">\'%1$s\' gönder</string>
+    <string name="send_many">%1$d dosya gönder</string>
+    <string name="send_text">Metin gönder</string>
+    <string name="refresh">Yenile</string>
+    <string name="preparing">Hazırlanıyor…</string>
+    <string name="sending">Gönderiliyor: %1$s</string>
+    <string name="send_failed">Gönderilemedi: %1$s</string>
+    <string name="retry">Yeniden dene</string>
+    <string name="close">Kapat</string>
+    <string name="sent">Gönderildi ✓</string>
+    <string name="cancelled">İptal edildi</string>
+    <string name="cancel_transfer">Gönderimi iptal et</string>
+    <string name="who">Hangi cihaza?</string>
+    <string name="searching">Cihaz aranıyor… Bilgisayarda Ekosistem penceresini açın.</string>
+    <string name="will_pair">eşleşecek</string>
+    <string name="file_fallback">dosya</string>
+    <string name="file_progress">%%%1$d · %2$s / %3$s</string>
+    <string name="percent">%%%1$d</string>
+    <string name="transfer_speed">%1$s/sn</string>
+    <string name="remaining">%1$s kaldı</string>
+    <string name="duration_seconds">%1$d sn</string>
+    <string name="duration_minutes">%1$d dk</string>
+    <string name="duration_hours_minutes">%1$d sa %2$d dk</string>
+
+    <!-- Güncellemeler -->
+    <string name="update_check">Güncellemeleri kontrol et</string>
+    <string name="update_auto">Otomatik kontrol et</string>
+    <string name="update_checking">Kontrol ediliyor…</string>
+    <string name="update_available">%1$s sürümü hazır</string>
+    <string name="update_notes_title">Yenilikler</string>
+    <string name="update_install">Güncelle</string>
+    <string name="update_later">Daha sonra</string>
+    <string name="update_downloading">Güncelleme indiriliyor</string>
+    <string name="update_none">En son sürümü kullanıyorsunuz</string>
+    <string name="update_allow_unknown">Ekosistem\'in bilinmeyen kaynaklardan uygulama kurmasına izin verin, ardından Güncelle\'e yeniden dokunun.</string>
+    <string name="update_failed_network">Güncelleme indirilemedi. İnternet bağlantınızı kontrol edip yeniden deneyin.</string>
+    <string name="update_failed_checksum">İndirilen dosya doğrulanamadı. Lütfen yeniden deneyin.</string>
+
+    <!-- Hatalar -->
+    <string name="err_cert">Cihaz sertifikası uyuşmuyor; eşleşmeyi yenileyin</string>
+    <string name="err_connect">Cihaza bağlanılamadı (kapalı ya da başka ağda)</string>
+    <string name="err_declined">Karşı cihaz aktarımı reddetti</string>
+    <string name="err_cancelled">Gönderim iptal edildi</string>
+    <string name="err_unknown">Bir sorun oluştu</string>
+
+    <!-- Gönderim servisi bildirimleri -->
+    <string name="notif_preparing">Hazırlanıyor</string>
+    <string name="notif_sending_text">Metin gönderiliyor</string>
+    <string name="notif_sending">Gönderiliyor: %1$s · %%%2$d</string>
+    <string name="notif_sent">Gönderildi: %1$s</string>
+    <string name="notif_failed">Gönderilemedi: %1$s</string>
+    <string name="notif_cancelled">Gönderim iptal edildi</string>
+    <string name="channel_name">Dosya aktarımı</string>
+</resources>

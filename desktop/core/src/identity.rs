@@ -29,7 +29,7 @@ impl Identity {
         fs::create_dir_all(dir)?;
         let meta_path = dir.join("identity.json");
         let meta: IdentityMeta = match fs::read_to_string(&meta_path) {
-            Ok(text) => serde_json::from_str(&text).context("identity.json okunamadı")?,
+            Ok(text) => serde_json::from_str(&text).context("could not read identity.json")?,
             Err(_) => {
                 let meta = IdentityMeta {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -67,7 +67,7 @@ impl Identity {
     pub fn set_name(&self, dir: &Path, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 32 {
-            anyhow::bail!("ad 1-32 karakter olmalı");
+            anyhow::bail!("name must be 1-32 characters");
         }
         let meta = IdentityMeta {
             id: self.id.clone(),

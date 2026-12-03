@@ -56,6 +56,7 @@ impl PairResponse {
             fingerprint: self.cert_fp.clone(),
             secret: self.secret.clone(),
             paired_at: crate::util::now_millis(),
+            alias: None,
         }
     }
 }

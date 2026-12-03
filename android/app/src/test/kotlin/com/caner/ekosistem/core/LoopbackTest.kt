@@ -125,6 +125,38 @@ class LoopbackTest {
     }
 
     @Test
+    fun cancelledUploadLeavesNoFile() {
+        val dir = tempDir()
+        val phone = Identity.loadOrCreate(File(dir, "phone"), "Telefonum")
+        val pc = Identity.loadOrCreate(File(dir, "pc"), "Bilgisayar")
+        val peers = PeerStore.load(File(dir, "phone-peers"))
+        val hooks = Recorder()
+        val server = ReceiveServer.start(phone, peers, DirSinkFactory(File(dir, "inbox")), hooks)
+        try {
+            val port = server.listeningPort
+            val unpinned = Sender(Https.newClient(null), loopback, port, null)
+            unpinned.pairStart(pc)
+            val pin = hooks.pins.poll(5, TimeUnit.SECONDS)!!.second
+            val paired = unpinned.pair(pc, pin)
+            val sender = Sender(Https.newClient(paired.remoteCertFp), loopback, port, paired.peer.secret)
+            // İlk ilerleme bildirimi geldiğinde kullanıcı gönderimi iptal eder.
+            val payload = ByteArray(4 * 1024 * 1024)
+            val film = Outgoing("film.mkv", 50L shl 20, "video/x-matroska") { payload.inputStream() }
+            assertThrows(Sender.Cancelled::class.java) {
+                sender.send(listOf(film)) { sender.cancel() }
+            }
+            val (fromName, failedName) = hooks.failed.poll(5, TimeUnit.SECONDS)!!
+            assertEquals("Bilgisayar", fromName)
+            assertEquals("film.mkv", failedName)
+            Thread.sleep(300)
+            assertTrue(File(dir, "inbox").listFiles().orEmpty().isEmpty())
+            assertTrue(hooks.received.isEmpty())
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
     fun repeatedPairRequestsAreLimited() {
         val dir = tempDir()
         val phone = Identity.loadOrCreate(File(dir, "phone"), "Telefonum")

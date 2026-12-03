@@ -26,6 +26,16 @@ class PeerStore private constructor(private val file: File, initial: List<Peer>)
         persistLocked()
     }
 
+    /** Cihaza kullanıcı adı verir; boş ad takma adı kaldırır. */
+    fun rename(id: String, alias: String?): Peer? = synchronized(lock) {
+        val cleaned = alias?.trim()?.takeIf { it.isNotEmpty() }
+        val index = items.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        items[index] = items[index].copy(alias = cleaned)
+        persistLocked()
+        items[index]
+    }
+
     private fun persistLocked() {
         val arr = JSONArray()
         items.forEach { arr.put(it.toJson()) }
