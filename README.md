@@ -40,7 +40,7 @@ More help: [Wiki](https://github.com/canerztk8/ekosistem/wiki) (installation, us
 If Ekosistem is useful to you, you can support its development:
 
 [![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/canerztk8)
-[![Support me on Ko-fi](https://storage.ko-fi.com/cdn/kofi2.png?v=3)](https://ko-fi.com/cztrk)
+<a href="https://ko-fi.com/cztrk"><img src="https://storage.ko-fi.com/cdn/kofi2.png?v=3" alt="Support me on Ko-fi" height="28"></a>
 
 ## License
 
