@@ -12,6 +12,7 @@ fi
 set -a
 . ./.keys/signing.env
 set +a
-export TAURI_SIGNING_PRIVATE_KEY=.keys/ekosistem.key
+# CLI anahtarı içerik olarak ister (dosya yolu base64 sanılıp hata verir).
+export TAURI_SIGNING_PRIVATE_KEY="$(cat .keys/ekosistem.key)"
 npx tauri build
 node scripts/make-latest.js
