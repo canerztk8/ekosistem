@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <title>Ekosistem</title>
+  <style>
+    :root { --accent: #0f9d7a; --accent-2: #0b7a5f; --danger: #c0392b; --line: #e2e8f0; --muted: #64748b; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      font: 14px/1.45 "Segoe UI", system-ui, sans-serif; color: #1b2430; background: #fff;
+      border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+    }
+    .band { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; }
+    .head { display: flex; align-items: center; gap: 10px; }
+    .head img { width: 28px; height: 28px; }
+    .head .title { font-weight: 600; }
+    .head .sub { color: var(--muted); font-size: 12px; }
+    .pin { font-size: 34px; font-weight: 700; letter-spacing: .25em; text-align: center; color: var(--accent-2); margin: 4px 0; }
+    .text { color: #334155; }
+    .names { color: var(--muted); font-size: 13px; max-height: 48px; overflow: hidden; }
+    .actions { display: flex; gap: 8px; justify-content: flex-end; }
+    button { font: inherit; cursor: pointer; border-radius: 8px; padding: 8px 16px; border: 1px solid transparent; }
+    .primary { background: var(--accent); color: #fff; }
+    .primary:hover { background: var(--accent-2); }
+    .ghost { background: #fff; border-color: var(--line); }
+    .ghost:hover { background: #f1f5f9; }
+    .close { position: absolute; top: 8px; right: 12px; border: none; background: none; color: var(--muted); font-size: 18px; padding: 2px 6px; }
+    .err { color: var(--danger); }
+  </style>
+</head>
+<body>
+  <div class="band" id="band"></div>
+  <script src="band.js"></script>
+</body>
+</html>

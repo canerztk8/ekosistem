@@ -1,0 +1,14 @@
+{
+  "name": "ekosistem-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Ekosistem masaüstü uygulaması (Tauri 2)",
+  "scripts": {
+    "tauri": "tauri",
+    "build": "tauri build",
+    "dev": "tauri dev"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

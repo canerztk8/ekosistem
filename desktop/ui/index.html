@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ekosistem</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="top">
+      <div class="brand">
+        <img src="logo.png" alt="" class="logo">
+        <div>
+          <h1>Ekosistem</h1>
+          <div class="sub" id="me">…</div>
+        </div>
+      </div>
+      <button id="open-folder" class="ghost">Alınan dosyalar</button>
+    </header>
+
+    <nav class="tabs">
+      <button data-tab="send" class="tab active">Gönder</button>
+      <button data-tab="devices" class="tab">Cihazlar</button>
+      <button data-tab="settings" class="tab">Ayarlar</button>
+    </nav>
+
+    <main>
+      <div id="fw-banner" class="banner hidden">
+        <div class="banner-text">
+          <strong>Telefon bu bilgisayarı göremeyebilir.</strong>
+          Windows Güvenlik Duvarı'ndan bu uygulamaya izin verilmedi.
+          <span id="fw-detail" class="muted"></span>
+        </div>
+        <button id="fw-fix" class="primary" type="button">İzin ver</button>
+      </div>
+      <section id="tab-send" class="panel active">
+        <div id="drop" class="drop">
+          <div class="drop-icon">⇄</div>
+          <div>Dosyaları buraya sürükleyin</div>
+          <div class="drop-actions"><span>ya da</span> <button id="pick" class="primary">Dosya seç</button></div>
+        </div>
+        <div id="selected" class="selected hidden">
+          <div class="selected-head">
+            <span id="selected-count"></span>
+            <button id="clear" class="ghost" type="button">Temizle</button>
+          </div>
+          <ul id="selected-list"></ul>
+        </div>
+        <h2>Gönderilecek cihaz</h2>
+        <div id="send-devices" class="devices"></div>
+        <p class="hint">Karşı cihazda Ekosistem uygulamasının açık ve iki cihazın aynı Wi-Fi'te olması gerekir.</p>
+      </section>
+
+      <section id="tab-devices" class="panel">
+        <h2>Cihazlar</h2>
+        <div id="device-list" class="devices"></div>
+        <p class="hint">Bir cihaz görünmüyorsa karşı cihazda uygulamayı açın; cihaz birkaç saniye içinde listelenir.</p>
+        <h3>IP adresiyle cihaz ekle</h3>
+        <p class="hint">Keşif çalışmazsa telefon uygulamasında gösterilen adresi elle girebilirsiniz.</p>
+        <form id="static-form" class="row">
+          <input id="static-input" placeholder="192.168.1.20:43110" autocomplete="off" required>
+          <button class="primary" type="submit">Ekle</button>
+        </form>
+        <ul id="static-list" class="chips"></ul>
+      </section>
+
+      <section id="tab-settings" class="panel">
+        <form id="settings-form" class="form">
+          <label>Bu cihazın adı
+            <input id="s-name" maxlength="32" autocomplete="off">
+          </label>
+          <label>İndirilen dosyaların klasörü
+            <div class="row">
+              <input id="s-dir" readonly>
+              <button type="button" id="s-dir-pick" class="ghost">Klasör seç</button>
+            </div>
+          </label>
+          <label class="check"><input type="checkbox" id="s-autostart"> Oturum açılışında başlat</label>
+          <label class="check"><input type="checkbox" id="s-ask"> Her aktarım öncesi onay iste</label>
+          <div class="row">
+            <button class="primary" type="submit">Kaydet</button>
+            <span id="s-status" class="status"></span>
+          </div>
+        </form>
+        <p class="hint small">Veri klasörü: <code id="s-datadir"></code><br>Sürüm <span id="s-version"></span></p>
+      </section>
+    </main>
+
+    <div id="progress" class="progress hidden">
+      <div class="progress-head">
+        <span id="progress-title"></span>
+        <span id="progress-pct"></span>
+      </div>
+      <div class="bar"><div id="progress-fill"></div></div>
+    </div>
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <div id="modal" class="modal hidden">
+    <div class="modal-box">
+      <h3 id="modal-title"></h3>
+      <p id="modal-text"></p>
+      <input id="modal-input" class="pin" inputmode="numeric" maxlength="6" autocomplete="off">
+      <div class="row">
+        <button id="modal-ok" class="primary">Tamam</button>
+        <button id="modal-cancel" class="ghost">Vazgeç</button>
+      </div>
+      <div id="modal-error" class="error"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

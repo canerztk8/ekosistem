@@ -1,0 +1,24 @@
+# Rust
+desktop/target/
+**/*.rsuser
+# Node
+desktop/node_modules/
+# Tauri
+desktop/src-tauri/gen/
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+android/captures/
+*.apk
+*.aab
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+# Runtime data
+*.log

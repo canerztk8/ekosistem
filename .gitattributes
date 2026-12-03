@@ -1,0 +1,7 @@
+# Metin dosyaları depoda LF ile durur; Windows toplu iş dosyaları CRLF ister.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.ico binary
+*.icns binary
+*.jar binary
