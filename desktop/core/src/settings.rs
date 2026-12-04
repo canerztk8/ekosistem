@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -22,6 +21,9 @@ pub struct SettingsData {
     pub static_addresses: Vec<String>,
     /// Arayüz dili (`en` varsayılan, `tr` Türkçe).
     pub language: String,
+    /// Dosya Gezgini sağ tık menüsüne "Ekosistem ile gönder" ve "Gönder" (Send To) kısayolu
+    /// eklensin mi. Yalnızca Windows'ta geçerlidir.
+    pub explorer_menu: bool,
 }
 
 impl SettingsData {
@@ -39,9 +41,12 @@ impl Default for SettingsData {
             device_name: None,
             download_dir: String::new(),
             autostart: true,
-            ask_before_accept: false,
+            // Eşleşmiş cihazlar da olsa gelen her aktarım varsayılan olarak sorulur: tek seferlik
+            // eşleşme verilmiş bir cihazın sessizce dosya bırakması ya da panoyu değiştirmesin.
+            ask_before_accept: true,
             static_addresses: Vec::new(),
             language: "en".to_string(),
+            explorer_menu: true,
         }
     }
 }
@@ -66,13 +71,7 @@ impl Settings {
     pub fn load(dir: &Path, default_download_dir: &Path) -> Result<Self> {
         let defaults = SettingsData::with_default_download_dir(default_download_dir);
         let path = dir.join("settings.json");
-        let data = match fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<SettingsData>(&text) {
-                Ok(d) => d,
-                Err(_) => defaults,
-            },
-            Err(_) => defaults,
-        };
+        let data = crate::util::read_json_or_quarantine::<SettingsData>(&path).unwrap_or(defaults);
         Ok(Self {
             path,
             data: RwLock::new(data),
@@ -88,7 +87,7 @@ impl Settings {
         change(&mut guard);
         let snapshot = guard.clone();
         drop(guard);
-        fs::write(&self.path, serde_json::to_string_pretty(&snapshot)?)?;
+        crate::util::write_atomic(&self.path, &serde_json::to_vec_pretty(&snapshot)?)?;
         Ok(snapshot)
     }
 }

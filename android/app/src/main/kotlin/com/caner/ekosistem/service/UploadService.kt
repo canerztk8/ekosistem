@@ -50,6 +50,8 @@ class UploadService : Service() {
     @Volatile
     private var cancelRequested = false
 
+    private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun attachBaseContext(newBase: Context) {
@@ -60,8 +62,16 @@ class UploadService : Service() {
         if (intent?.action == ACTION_CANCEL) {
             cancelRequested = true
             sender?.cancel()
+            // Boştayken gelen iptal servisi uyandırmış olabilir; hemen kapat.
+            if (!busy.get()) stopSelf()
             return START_NOT_STICKY
         }
+        // Aynı anda tek gönderim: ikinci başlatma ilkinin üzerine yazmaz, durumu bozmaz.
+        if (!busy.compareAndSet(false, true)) {
+            Log.w(TAG, "bir gönderim sürerken yenisi başlatılmak istendi; yoksayıldı")
+            return START_NOT_STICKY
+        }
+        cancelRequested = false
         createChannel()
         startForegroundCompat(notification(getString(R.string.notif_preparing), ongoing = true, 0f))
         val container = (application as EkosistemApp).container
@@ -78,28 +88,45 @@ class UploadService : Service() {
         val uris = intent.getParcelableArrayListExtra<Uri>(EXTRA_URIS) ?: emptyList()
         val text = intent.getStringExtra(EXTRA_TEXT)
         val fallbackMime = intent.type
+        // Uygulamanın kendi dosyası (çekilen fotoğraf, taranmış PDF): adı ve türü açıkça verilir.
+        val filePath = intent.getStringExtra(EXTRA_FILE_PATH)
+        val deleteAfter = intent.getBooleanExtra(EXTRA_FILE_DELETE, false)
         scope.launch {
             try {
-                val s = Sender(Https.newClient(fingerprint), InetAddress.getByName(host), port, secret)
+                val s = Sender(Https.newClient(fingerprint ?: ""), InetAddress.getByName(host), port, secret)
                 sender = s
-                if (uris.isEmpty()) {
+                // Uygulamaya ait dosya yalnızca gönderim başarılı olursa silinir; hata durumunda yeniden denenebilir.
+                var sentFile: File? = null
+                val prepared: List<Prepared> = if (filePath != null) {
+                    val file = File(filePath)
+                    if (deleteAfter) sentFile = file
+                    val outgoing = Outgoing(
+                        intent.getStringExtra(EXTRA_FILE_NAME) ?: file.name,
+                        file.length(),
+                        intent.getStringExtra(EXTRA_FILE_MIME) ?: "application/octet-stream",
+                    ) { FileInputStream(file) }
+                    listOf(Prepared(outgoing, null))
+                } else {
+                    uris.map { describe(it, fallbackMime) }
+                }
+                if (prepared.isEmpty()) {
                     val body = text ?: throw SenderException("nothing to send")
                     updateNotification(target, getString(R.string.notif_sending_text), 0f)
                     s.sendClipboard(body)
                     container.setUpload(UploadState.Done(0, body.length.toLong(), target))
                 } else {
-                    val files = uris.map { describe(it, fallbackMime) }
                     try {
-                        val summary = s.send(files.map { it.outgoing }) { p ->
+                        val summary = s.send(prepared.map { it.outgoing }) { p ->
                             val fraction = if (p.totalSize > 0) p.totalSent.toFloat() / p.totalSize else 0f
                             container.setUpload(
                                 UploadState.Running(p.fileName, p.fileSent, p.fileSize, p.totalSent, p.totalSize),
                             )
                             updateNotification(target, p.fileName, fraction)
                         }
+                        sentFile?.delete()
                         container.setUpload(UploadState.Done(summary.files.size, summary.totalBytes, target))
                     } finally {
-                        files.forEach { it.cleanup?.invoke() }
+                        prepared.forEach { it.cleanup?.invoke() }
                     }
                 }
                 notifyDone(getString(R.string.notif_sent, target))
@@ -116,13 +143,22 @@ class UploadService : Service() {
                 }
             }
             sender = null
+            busy.set(false)
             stopSelf()
         }
         return START_NOT_STICKY
     }
 
     private fun finishWithError(message: String) {
+        busy.set(false)
         (application as EkosistemApp).container.setUpload(UploadState.Failed(message))
+        stopSelf()
+    }
+
+    /** Android 15: dataSync ön plan servisi 6 saatte zorla durdurulur; gönderim iptal edilmiş sayılır. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        cancelRequested = true
+        sender?.cancel()
         stopSelf()
     }
 
@@ -224,6 +260,7 @@ class UploadService : Service() {
         e is Sender.Declined -> getString(R.string.err_declined)
         e is SenderException && e.status == 409 -> getString(R.string.err_declined)
         e is SenderException && e.status == 401 -> getString(R.string.err_cert)
+        e is IllegalArgumentException -> getString(R.string.err_cert)
         e is java.security.cert.CertificateException || e is javax.net.ssl.SSLHandshakeException -> getString(R.string.err_cert)
         e is java.net.ConnectException || e is java.net.UnknownHostException || e is java.net.SocketTimeoutException ->
             getString(R.string.err_connect)
@@ -236,9 +273,11 @@ class UploadService : Service() {
         val m = message.trim()
         val pairs = listOf(
             "the other device declined the transfer" to R.string.err_declined,
+            "the other device runs an older Ekosistem; update it to pair" to R.string.err_update,
+            "not enough free space on the other device" to R.string.err_no_space,
             "no files to send" to R.string.err_unknown,
         )
-        for ((en, res) in pairs) if (m == en) return getString(res)
+        for ((en, res) in pairs) if (m == en || (en != "no files to send" && m.startsWith(en))) return getString(res)
         if (m.startsWith("could not connect")) return getString(R.string.err_connect)
         // "the other device returned 500: {..." gibi yanıtlar kullanıcı için gürültüdür.
         if (m.startsWith("the other device returned") || m.startsWith("invalid response")) return m
@@ -277,10 +316,20 @@ class UploadService : Service() {
         private const val EXTRA_NAME = "name"
         private const val EXTRA_URIS = "uris"
         private const val EXTRA_TEXT = "text"
+        private const val EXTRA_FILE_PATH = "filePath"
+        private const val EXTRA_FILE_NAME = "fileName"
+        private const val EXTRA_FILE_MIME = "fileMime"
+        private const val EXTRA_FILE_DELETE = "fileDelete"
 
-        /** Dosya (ya da yalnızca metin) gönderimini başlatır. Uygulama ön plandayken çağrılmalı. */
-        fun start(context: Context, device: Device, uris: List<Uri>, text: String?, fallbackMime: String? = null) {
-            containerOf(context).setUpload(UploadState.Running("", 0, 0, 0, 0))
+        /**
+         * Dosya (ya da yalnızca metin) gönderimini başlatır. Uygulama ön plandayken çağrılmalı.
+         * Başka bir gönderim sürdüğü için başlatılmazsa false döner; bunu kullanıcıya gösteren çağrandır.
+         */
+        fun start(context: Context, device: Device, uris: List<Uri>, text: String?, fallbackMime: String? = null): Boolean {
+            val container = containerOf(context)
+            // Sürmekte olan gönderim varken yenisi başlatılmaz.
+            if (container.upload.value is UploadState.Running) return false
+            container.setUpload(UploadState.Running("", 0, 0, 0, 0))
             val intent = Intent(context, UploadService::class.java)
                 .putExtra(EXTRA_HOST, device.host.hostAddress)
                 .putExtra(EXTRA_PORT, device.port)
@@ -291,11 +340,35 @@ class UploadService : Service() {
                 .putExtra(EXTRA_TEXT, text)
                 .setType(fallbackMime)
             ContextCompat.startForegroundService(context, intent)
+            return true
         }
 
         /** Sürmekte olan gönderimi iptal eder. */
         fun cancel(context: Context) {
             context.startService(Intent(context, UploadService::class.java).setAction(ACTION_CANCEL))
+        }
+
+        /**
+         * Uygulamanın kendi dosyasını (çekilen fotoğraf, taranmış PDF) adı ve türü ile gönderir.
+         * `deleteAfter` true ise dosya gönderim bitince (başarılı ya da değil) silinir.
+         */
+        fun startFile(context: Context, device: Device, file: File, name: String, mime: String, deleteAfter: Boolean) {
+            if (containerOf(context).upload.value is UploadState.Running) {
+                containerOf(context).showMessage(context.getString(R.string.err_busy))
+                return
+            }
+            containerOf(context).setUpload(UploadState.Running("", 0, 0, 0, 0))
+            val intent = Intent(context, UploadService::class.java)
+                .putExtra(EXTRA_HOST, device.host.hostAddress)
+                .putExtra(EXTRA_PORT, device.port)
+                .putExtra(EXTRA_FINGERPRINT, device.fingerprint)
+                .putExtra(EXTRA_SECRET, device.secret)
+                .putExtra(EXTRA_NAME, device.name)
+                .putExtra(EXTRA_FILE_PATH, file.absolutePath)
+                .putExtra(EXTRA_FILE_NAME, name)
+                .putExtra(EXTRA_FILE_MIME, mime)
+                .putExtra(EXTRA_FILE_DELETE, deleteAfter)
+            ContextCompat.startForegroundService(context, intent)
         }
 
         private fun containerOf(context: Context) = (context.applicationContext as EkosistemApp).container

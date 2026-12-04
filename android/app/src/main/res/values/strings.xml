@@ -45,6 +45,18 @@
     <string name="received_one">%1$s: \'%2$s\' received</string>
     <string name="received_many">%1$s: %2$d files received</string>
     <string name="clipboard_received">%1$s sent text to the clipboard</string>
+    <string name="link_received">%1$s sent a link</string>
+    <string name="open_link">Open link</string>
+    <string name="no_app_to_open_link">No app can open this link</string>
+
+    <!-- Send text or link (in-app) -->
+    <string name="send_text_title">Send text or a link</string>
+    <string name="send_text_hint">Type or paste text or a link</string>
+    <string name="paste">Paste</string>
+    <string name="clipboard_empty">The clipboard is empty</string>
+    <string name="send_to_name">Send to %1$s</string>
+    <string name="text_sent">Sent to %1$s ✓</string>
+    <string name="no_paired_devices">Pair a computer first; then you can send it text from here.</string>
     <string name="renamed">Device renamed</string>
     <string name="rename_title">Rename device</string>
     <string name="rename_hint">This name is shown only on this phone. Leave it empty to use the name the device reports.</string>
@@ -114,6 +126,19 @@
     <string name="err_declined">The other device declined the transfer</string>
     <string name="err_cancelled">Transfer cancelled</string>
     <string name="err_unknown">Something went wrong</string>
+    <string name="err_busy">A transfer is already in progress; wait for it to finish</string>
+    <string name="err_update">The other device runs an older Ekosistem; update it to pair</string>
+    <string name="err_no_space">Not enough free space on the other device</string>
+    <string name="identity_regenerated">The device certificate could not be read and was renewed. Pair your devices again.</string>
+    <string name="pair_verify_title">Is this code shown on %1$s as well?</string>
+    <string name="pair_verify_hint">Pair only if both devices show the same code.</string>
+    <string name="pair_verify_yes">Yes, same code</string>
+    <string name="pair_verify_no">No</string>
+    <string name="pair_check_title">Check the code</string>
+    <string name="pair_check_text">Does %1$s show the same code? Continue only if both codes are identical.</string>
+    <string name="pair_check_yes">Same code, pair</string>
+    <string name="pair_check_no">Cancel</string>
+    <string name="pair_verify_rejected">The other device did not confirm the code</string>
 
     <!-- Upload service notifications -->
     <string name="notif_preparing">Preparing</string>
@@ -123,4 +148,74 @@
     <string name="notif_failed">Could not send: %1$s</string>
     <string name="notif_cancelled">Transfer cancelled</string>
     <string name="channel_name">File transfer</string>
+    <string name="channel_receive">Incoming files</string>
+    <string name="channel_received">File arrived alerts</string>
+    <string name="notif_receiving">Receiving a file…</string>
+
+    <!-- Arka planda al: ayar, bildirim ve kurulum rehberi -->
+    <string name="background_receive">Receive in the background</string>
+    <string name="channel_listen">Background receiving</string>
+    <string name="notif_listening">Listening: the computer can send files to this phone</string>
+    <string name="bg_service_failed">Background receiving could not be started on this phone</string>
+    <string name="bg_setup_title">Set up background receiving</string>
+    <string name="bg_setup_intro">Do these once so the phone stays reachable. Otherwise Android or the phone\'s system may stop Ekosistem while the screen is off.</string>
+    <string name="bg_step_autostart">Autostart: On</string>
+    <string name="bg_step_autostart_why">So listening starts again after the phone restarts.</string>
+    <string name="bg_step_battery">Battery saver: No restrictions</string>
+    <string name="bg_step_battery_why">So the app is not stopped in the background.</string>
+    <string name="bg_step_lock">Lock Ekosistem in the recent apps list</string>
+    <string name="bg_step_lock_why">Press and hold the Ekosistem card in the recent apps list and tap the lock. Otherwise swiping the card away stops listening.</string>
+    <string name="bg_step_ignore_opt">Allow unrestricted battery use</string>
+    <string name="bg_step_ignore_opt_why">Lets Ekosistem keep listening while the phone is idle.</string>
+    <string name="bg_step_done">Done</string>
+    <string name="bg_step_allow">Allow</string>
+    <!-- Camera and document scanner -->
+    <string name="camera_button">Camera</string>
+    <string name="scan_button">Scan document</string>
+    <string name="scans_button">My scans</string>
+    <string name="send">Send</string>
+    <string name="back">Back</string>
+    <string name="retake">Retake</string>
+    <string name="discard">Discard</string>
+    <string name="rotate">Rotate</string>
+    <string name="flip_camera">Flip camera</string>
+    <string name="gallery">Gallery</string>
+    <string name="torch_on">Flash on</string>
+    <string name="torch_off">Flash off</string>
+    <string name="camera_allow">Allow camera</string>
+    <string name="open_settings">Open settings</string>
+    <string name="camera_permission_rationale">The camera is needed to take photos and scan documents. The photo is sent only after you confirm it.</string>
+    <string name="camera_failed">Camera error: %1$s</string>
+    <string name="photo_confirm_hint">Send this photo to the computer? It is not saved on the phone.</string>
+    <string name="send_photo">Send photo</string>
+    <string name="scan_hint">Fit the document inside the frame, then tap the shutter.</string>
+    <string name="scan_pages_so_far">%1$d page(s) added</string>
+    <string name="scan_edit_title">Adjust corners</string>
+    <string name="scan_preview_title">Preview</string>
+    <string name="scan_drag_hint">Drag the green corners to fit the page</string>
+    <string name="scan_apply">Apply</string>
+    <string name="scan_adjust">Adjust</string>
+    <string name="scan_page_done">Page done</string>
+    <string name="filter_original">Original</string>
+    <string name="filter_enhance">Magic color</string>
+    <string name="filter_grayscale">Grayscale</string>
+    <string name="filter_black_white">Black &amp; white</string>
+    <string name="filter_lighten">Lighten</string>
+    <string name="filter_sepia">Sepia</string>
+    <string name="scan_review_title">Save scan</string>
+    <string name="scan_title_label">Title</string>
+    <string name="scan_default_title">Scan %1$s</string>
+    <string name="scan_page_count">%1$d page(s)</string>
+    <string name="scan_add_page">Add page</string>
+    <string name="scan_delete_page_title">Delete page?</string>
+    <string name="scan_delete_page_text">Page %1$d will be removed from this scan.</string>
+    <string name="scan_saving_page">Saving… page %1$d of %2$d</string>
+    <string name="scan_save_failed">Could not save: %1$s</string>
+    <string name="save_and_send">Save &amp; send</string>
+    <string name="scans_title">My scans</string>
+    <string name="scans_empty">No scans yet. Tap \"Scan document\" on the main screen.</string>
+    <string name="scan_meta">%1$d page(s) · %2$s</string>
+    <string name="scan_page_number">Page %1$d</string>
+    <string name="scan_recognized_text">Recognized text</string>
+    <string name="scan_delete_confirm">Delete \"%1$s\"? The PDF and its pages are removed from the phone.</string>
 </resources>

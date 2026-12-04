@@ -21,7 +21,13 @@ import java.security.MessageDigest
  * Messages that may reach the user are English (the default language); the UI layer
  * translates them.
  */
-class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, private val secret: String?) {
+class Sender(
+    /** Eşleşme öncesi adımlarda parmak izi bilinmez; `pair` yanıttaki parmak izine istemciyi sabitler. */
+    private var http: OkHttpClient,
+    host: InetAddress,
+    port: Int,
+    private val secret: String?,
+) {
     private val base = "https://${hostForUrl(host)}:$port"
 
     /** Set by [cancel]; the request in progress is aborted by OkHttp. */
@@ -30,6 +36,17 @@ class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, priva
 
     @Volatile
     private var current: Call? = null
+
+    /** PIN gönderilmiş, doğrulama kodu gösterilmiş; kullanıcı onayından sonra tamamlanır. */
+    private var pairing: PendingPairing? = null
+
+    private class PendingPairing(
+        val ephemeral: Pairing.Ephemeral,
+        val challenge: PairChallenge,
+        val shared: ByteArray,
+        val initiatorFp: String,
+        val initiatorId: String,
+    )
 
     /** The user cancelled the transfer. */
     class Cancelled : IOException("transfer cancelled")
@@ -55,7 +72,13 @@ class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, priva
         )
     }
 
-    fun pair(me: Identity, pin: String): PairResult {
+    /**
+     * PIN'i (taahhütle) gönderir; iki ekranda gösterilecek doğrulama kodunu döner. Karşı tarafın
+     * sertifikası artık bilindiği için istemci o parmak izine sabitlenir: [confirmPair] ondan
+     * başkasına gitmez.
+     */
+    fun pair(me: Identity, pin: String): String {
+        val ephemeral = Pairing.Ephemeral()
         val res = call(
             "POST", "/v1/pair",
             JSONObject()
@@ -63,9 +86,45 @@ class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, priva
                 .put("name", me.name)
                 .put("platform", Protocol.PLATFORM)
                 .put("pin", pin.trim())
-                .put("certFp", me.fingerprint),
+                .put("certFp", me.fingerprint)
+                .put("commit", Util.hex(ephemeral.commit)),
         )
-        return PairResult.fromJson(res)
+        val challenge = PairChallenge.fromJson(res)
+        http = Https.newClient(challenge.certFp)
+        val shared = try {
+            ephemeral.agree(challenge.publicKey)
+        } catch (e: Exception) {
+            throw SenderException("the other device's pairing key is invalid", 0, e)
+        }
+        val code = Pairing.code(shared, ephemeral.nonce, challenge.nonce, me.fingerprint, challenge.certFp)
+        pairing = PendingPairing(ephemeral, challenge, shared, me.fingerprint, me.id)
+        return code
+    }
+
+    /** Kullanıcı iki ekrandaki kodun aynı olduğunu gördükten sonra çağrılır. */
+    fun confirmPair(me: Identity): PairResult {
+        val p = pairing ?: throw SenderException("pairing was not started")
+        pairing = null
+        call(
+            "POST", "/v1/pair/verify",
+            JSONObject()
+                .put("id", me.id)
+                .put("commit", Util.hex(p.ephemeral.commit))
+                .put("publicKey", Util.hex(p.ephemeral.publicKey))
+                .put("nonce", Util.hex(p.ephemeral.nonce)),
+        )
+        val secret = Pairing.secret(
+            p.shared, p.ephemeral.nonce, p.challenge.nonce, p.initiatorFp, p.challenge.certFp, p.initiatorId, p.challenge.peerId,
+        )
+        val peer = Peer(
+            id = p.challenge.peerId,
+            name = p.challenge.peerName,
+            platform = p.challenge.platform,
+            fingerprint = p.challenge.certFp,
+            secret = secret,
+            pairedAt = Util.nowMillis(),
+        )
+        return PairResult(peer, p.challenge.certFp)
     }
 
     fun sendClipboard(text: String) {
@@ -74,7 +133,9 @@ class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, priva
 
     /**
      * Sends the files one by one; if the digests disagree the file is retried once.
-     * After any failure the receiver is asked to delete what it has so far.
+     * Kullanıcı iptali ya da bozuk ulaşma: karşı taraftaki her şey silinir. Ağ hatası (bağlantı
+     * koptu, süreç kapandı) ise tamamlanan dosyalar kalır ve "tamamlandı" bildirimiyle alıcı bunları
+     * listeler; %99'da kopan aktarım geri kalanı kaybetmesin.
      */
     fun send(files: List<Outgoing>, onProgress: (SendProgress) -> Unit = {}): SendSummary {
         if (files.isEmpty()) throw SenderException("no files to send")
@@ -107,11 +168,15 @@ class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, priva
             }
             call("POST", "/v1/transfer/$tid/done")
         } catch (e: Exception) {
-            runCatching { cancelRemote(tid) }
+            val discard = e is Cancelled || e is Declined || e.message?.contains("arrived corrupted") == true
+            runCatching { if (discard) cancelRemote(tid) else finishRemote(tid) }
             throw if (cancelled) Cancelled() else e
         }
         return SendSummary(files.map { it.name }, totalSize)
     }
+
+    /** Ağ hatasında tamamlanan dosyaların alıcıya bildirilmesini sağlar (`done`). */
+    private fun finishRemote(tid: String) = remote(tid, "done")
 
     private fun checkCancelled() {
         if (cancelled) throw Cancelled()
@@ -181,6 +246,16 @@ class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, priva
                 }
                 return text
             }
+        } catch (e: SenderException) {
+            if (cancelled) throw Cancelled()
+            // Protokol sürümü ve disk alanı hataları kullanıcıya doğrudan anlatılır.
+            if (e.message?.contains("\"updateRequired\"") == true) {
+                throw SenderException("the other device runs an older Ekosistem; update it to pair", e.status, e)
+            }
+            if (e.message?.contains("\"insufficientStorage\"") == true) {
+                throw SenderException("not enough free space on the other device", e.status, e)
+            }
+            throw e
         } catch (e: IOException) {
             if (cancelled) throw Cancelled()
             throw e
@@ -190,9 +265,11 @@ class Sender(private val http: OkHttpClient, host: InetAddress, port: Int, priva
     }
 
     /** Asks the receiver to delete the transfer; runs even after [cancel]. */
-    private fun cancelRemote(tid: String) {
+    private fun cancelRemote(tid: String) = remote(tid, "cancel")
+
+    private fun remote(tid: String, action: String) {
         val request = Request.Builder()
-            .url("$base/v1/transfer/$tid/cancel")
+            .url("$base/v1/transfer/$tid/$action")
             .header("Authorization", "Bearer ${secret ?: ""}")
             .method("POST", EMPTY_BODY)
             .build()

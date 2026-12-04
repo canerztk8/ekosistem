@@ -3,6 +3,7 @@ package com.caner.ekosistem.core
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 
 /** Eşleşmiş cihazlar (dizideki sıra korunur; `peers.json`). */
 class PeerStore private constructor(private val file: File, initial: List<Peer>) {
@@ -13,7 +14,11 @@ class PeerStore private constructor(private val file: File, initial: List<Peer>)
 
     fun get(id: String): Peer? = synchronized(lock) { items.firstOrNull { it.id == id } }
 
-    fun bySecret(secret: String): Peer? = synchronized(lock) { items.firstOrNull { it.secret == secret } }
+    /** Sır karşılaştırması sabit zamanlıdır; Bearer sırrının bayt bayt sızdırılması engellenir. */
+    fun bySecret(secret: String): Peer? = synchronized(lock) {
+        val given = secret.toByteArray()
+        items.firstOrNull { MessageDigest.isEqual(it.secret.toByteArray(), given) }
+    }
 
     fun add(peer: Peer) = synchronized(lock) {
         items.removeAll { it.id == peer.id || it.secret == peer.secret }
@@ -61,11 +66,15 @@ class PeerStore private constructor(private val file: File, initial: List<Peer>)
                     val arr = JSONObject(file.readText()).optJSONArray("peers") ?: JSONArray()
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
-                        Peer.fromJson(o)?.let { items.add(it) }
+                        val peer = Peer.fromJson(o) ?: continue
+                        // Parmak izi geçersiz kayıt (eski, sabitlemesiz eşleşme) bağlanamaz; yeniden eşleşme gerekir.
+                        if (!Protocol.isFingerprint(peer.fingerprint)) continue
+                        items.add(peer)
                     }
                 }
             } catch (e: Exception) {
-                // Bozuk dosya: boş listeyle devam et.
+                // Bozuk dosya: üzerine yazılmaz, kenara alınır ve boş listeyle devam edilir.
+                runCatching { file.renameTo(File(dir, "peers.corrupt-${System.currentTimeMillis()}.json")) }
             }
             return PeerStore(file, items)
         }

@@ -1,7 +1,7 @@
 //! Kurulum kimliği: kalıcı cihaz kimliği, görünen ad ve öz imzalı sertifika.
 
 use crate::util::sha256_hex;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rcgen::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -15,6 +15,9 @@ pub struct Identity {
     pub key_der: Vec<u8>,
     /// Sertifika DER'inin SHA-256 özeti (küçük harf onaltılık).
     pub fingerprint: String,
+    /// Sertifika ya da anahtar dosyası vardı ama geçersizdi; yenisi üretildi. Eski parmak izi
+    /// geçersiz olduğu için bütün eşleşmeler karşı tarafta reddedilir; kullanıcıya bildirilir.
+    pub regenerated: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -24,34 +27,52 @@ struct IdentityMeta {
 }
 
 impl Identity {
-    /// Dizinde kimlik varsa yükler, yoksa üretir ve kaydeder.
+    /// Dizinde kimlik varsa yükler, yoksa üretir ve kaydeder. Bozuk dosyalar kenara alınır ve
+    /// yeniden üretilir; bu durumda parmak izi değişir ve karşı tarafların yeniden eşleşmesi gerekir.
     pub fn load_or_create(dir: &Path, default_name: &str) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let meta_path = dir.join("identity.json");
-        let meta: IdentityMeta = match fs::read_to_string(&meta_path) {
-            Ok(text) => serde_json::from_str(&text).context("could not read identity.json")?,
-            Err(_) => {
+        let meta: IdentityMeta = match crate::util::read_json_or_quarantine::<IdentityMeta>(&meta_path) {
+            Some(m) if !m.id.trim().is_empty() => m,
+            _ => {
                 let meta = IdentityMeta {
                     id: uuid::Uuid::new_v4().to_string(),
                     name: default_name.to_string(),
                 };
-                fs::write(&meta_path, serde_json::to_string_pretty(&meta)?)?;
+                crate::util::write_atomic(&meta_path, &serde_json::to_vec_pretty(&meta)?)?;
                 meta
             }
         };
 
         let cert_path = dir.join("cert.der");
         let key_path = dir.join("key.der");
-        let (cert_der, key_der) = match (fs::read(&cert_path), fs::read(&key_path)) {
-            (Ok(c), Ok(k)) if !c.is_empty() && !k.is_empty() => (c, k),
-            _ => {
+        let existing = match (fs::read(&cert_path), fs::read(&key_path)) {
+            (Ok(c), Ok(k)) if !c.is_empty() && !k.is_empty() => match Self::config_from(c.clone(), k.clone()) {
+                Ok(_) => Some((c, k)),
+                Err(e) => {
+                    log::error!("sertifika ya da anahtar yüklenemedi ({e}); kimlik yeniden üretiliyor");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let ((cert_der, key_der), regenerated) = match existing {
+            Some(pair) => (pair, false),
+            None => {
+                // Bozuk dosyalar silinmez; kenara alınır (tanılama için).
+                let stamp = crate::util::now_millis();
+                for path in [&cert_path, &key_path] {
+                    if path.exists() {
+                        let _ = fs::rename(path, path.with_extension(format!("corrupt-{stamp}")));
+                    }
+                }
                 let CertifiedKey { cert, key_pair } =
                     rcgen::generate_simple_self_signed(vec!["ekosistem.local".to_string()])?;
                 let c = cert.der().as_ref().to_vec();
                 let k = key_pair.serialize_der();
-                fs::write(&cert_path, &c)?;
-                fs::write(&key_path, &k)?;
-                (c, k)
+                crate::util::write_atomic(&cert_path, &c)?;
+                crate::util::write_atomic(&key_path, &k)?;
+                ((c, k), true)
             }
         };
         let fingerprint = sha256_hex(&cert_der);
@@ -61,6 +82,7 @@ impl Identity {
             cert_der,
             key_der,
             fingerprint,
+            regenerated,
         })
     }
 
@@ -73,25 +95,29 @@ impl Identity {
             id: self.id.clone(),
             name: name.to_string(),
         };
-        fs::write(
-            dir.join("identity.json"),
-            serde_json::to_string_pretty(&meta)?,
+        crate::util::write_atomic(
+            &dir.join("identity.json"),
+            &serde_json::to_vec_pretty(&meta)?,
         )?;
         Ok(())
     }
 
-    /// TLS sunucusu için rustls yapılandırması (yalnız bu sertifikayla).
-    pub fn tls_server_config(&self) -> Result<rustls::ServerConfig> {
+    fn config_from(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<rustls::ServerConfig> {
         crate::ensure_crypto_provider();
-        let certs = vec![rustls::pki_types::CertificateDer::from(self.cert_der.clone())];
+        let certs = vec![rustls::pki_types::CertificateDer::from(cert_der)];
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            self.key_der.clone(),
+            key_der,
         ));
         let mut config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(config)
+    }
+
+    /// TLS sunucusu için rustls yapılandırması (yalnız bu sertifikayla).
+    pub fn tls_server_config(&self) -> Result<rustls::ServerConfig> {
+        Self::config_from(self.cert_der.clone(), self.key_der.clone())
     }
 }
 

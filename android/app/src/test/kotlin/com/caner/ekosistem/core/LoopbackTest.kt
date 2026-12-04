@@ -5,6 +5,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.json.JSONObject
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Test
 import java.io.File
 import java.net.InetAddress
@@ -30,7 +34,7 @@ class LoopbackTest {
             assertTrue(port > 0)
 
             // Eşleşme: kod alıcıda gösterilir, başlatan taraf kodu gönderir.
-            val unpinned = Sender(Https.newClient(null), loopback, port, null)
+            val unpinned = Sender(Https.newPairingClient(), loopback, port, null)
             val info = unpinned.info(phone.id)
             assertEquals(phone.id, info.id)
             assertEquals("Telefonum", info.name)
@@ -45,7 +49,12 @@ class LoopbackTest {
             val wrong = assertThrows(SenderException::class.java) { unpinned.pair(pc, wrongPin) }
             assertEquals(401, wrong.status)
 
-            val paired = unpinned.pair(pc, pin)
+            // v2: PIN karşılığında sır değil doğrulama kodu verilir; eşleşme kod onaylanınca tamamlanır.
+            val code = unpinned.pair(pc, pin)
+            assertEquals(6, code.length)
+            assertTrue(peers.get(pc.id) == null)
+            val paired = unpinned.confirmPair(pc)
+            assertEquals(code, hooks.verifies.poll(5, TimeUnit.SECONDS)!!.second)
             assertEquals(phone.fingerprint, paired.remoteCertFp)
             assertTrue(peers.get(pc.id) != null)
             // `?peer=` ile sorulan kimlik gönderenin kendisidir; alıcı onu eşleşmiş saymalı.
@@ -107,17 +116,18 @@ class LoopbackTest {
         val server = ReceiveServer.start(phone, peers, DirSinkFactory(File(dir, "inbox")), hooks)
         try {
             val port = server.listeningPort
-            val unpinned = Sender(Https.newClient(null), loopback, port, null)
+            val unpinned = Sender(Https.newPairingClient(), loopback, port, null)
             unpinned.pairStart(pc)
             val pin = hooks.pins.poll(5, TimeUnit.SECONDS)!!.second
-            val paired = unpinned.pair(pc, pin)
+            unpinned.pair(pc, pin)
+            val paired = unpinned.confirmPair(pc)
             val sender = Sender(Https.newClient(paired.remoteCertFp), loopback, port, paired.peer.secret)
             // İlan edilen boyut gönderilenden büyük: akış erken biter, alıcı dosyayı bırakmaz.
             val lies = Outgoing("buyuk.bin", 100_000, "application/octet-stream") { ByteArray(10).inputStream() }
             assertThrows(Exception::class.java) { sender.send(listOf(lies)) }
             Thread.sleep(300)
             val inbox = File(dir, "inbox")
-            assertTrue(inbox.listFiles().orEmpty().isEmpty())
+            assertTrue(inbox.listFiles().orEmpty().joinToString { it.name }, inbox.listFiles().orEmpty().isEmpty())
             assertTrue(hooks.received.isEmpty())
         } finally {
             server.stop()
@@ -134,10 +144,11 @@ class LoopbackTest {
         val server = ReceiveServer.start(phone, peers, DirSinkFactory(File(dir, "inbox")), hooks)
         try {
             val port = server.listeningPort
-            val unpinned = Sender(Https.newClient(null), loopback, port, null)
+            val unpinned = Sender(Https.newPairingClient(), loopback, port, null)
             unpinned.pairStart(pc)
             val pin = hooks.pins.poll(5, TimeUnit.SECONDS)!!.second
-            val paired = unpinned.pair(pc, pin)
+            unpinned.pair(pc, pin)
+            val paired = unpinned.confirmPair(pc)
             val sender = Sender(Https.newClient(paired.remoteCertFp), loopback, port, paired.peer.secret)
             // İlk ilerleme bildirimi geldiğinde kullanıcı gönderimi iptal eder.
             val payload = ByteArray(4 * 1024 * 1024)
@@ -163,7 +174,7 @@ class LoopbackTest {
         val pc = Identity.loadOrCreate(File(dir, "pc"), "Bilgisayar")
         val server = ReceiveServer.start(phone, PeerStore.load(File(dir, "peers")), DirSinkFactory(File(dir, "inbox")), Recorder())
         try {
-            val sender = Sender(Https.newClient(null), loopback, server.listeningPort, null)
+            val sender = Sender(Https.newPairingClient(), loopback, server.listeningPort, null)
             repeat(ReceiveServer.MAX_PENDING_PAIRS) { sender.pairStart(pc) }
             val fourth = assertThrows(SenderException::class.java) { sender.pairStart(pc) }
             assertEquals(429, fourth.status)
@@ -171,6 +182,89 @@ class LoopbackTest {
             val nameless = Identity(pc.id, "", pc.cert, pc.key)
             val bad = assertThrows(SenderException::class.java) { sender.pairStart(nameless) }
             assertEquals(400, bad.status)
+        } finally {
+            server.stop()
+        }
+    }
+
+    /** Eski istemciler taahhüt (commit) göndermez; eşleşme güncelleme hatasıyla reddedilir. */
+    @Test
+    fun pairingWithoutCommitIsRejectedAsOutdated() {
+        val dir = tempDir()
+        val phone = Identity.loadOrCreate(File(dir, "phone"), "Telefonum")
+        val pc = Identity.loadOrCreate(File(dir, "pc"), "Bilgisayar")
+        val hooks = Recorder()
+        val server = ReceiveServer.start(phone, PeerStore.load(File(dir, "peers")), DirSinkFactory(File(dir, "inbox")), hooks)
+        try {
+            val sender = Sender(Https.newPairingClient(), loopback, server.listeningPort, null)
+            sender.pairStart(pc)
+            val pin = hooks.pins.poll(5, TimeUnit.SECONDS)!!.second
+            val body = JSONObject()
+                .put("id", pc.id).put("name", "Bilgisayar").put("platform", "windows")
+                .put("pin", pin).put("certFp", pc.fingerprint)
+                .toString().toRequestBody("application/json".toMediaTypeOrNull())
+            val request = Request.Builder().url("https://127.0.0.1:${server.listeningPort}/v1/pair").post(body).build()
+            Https.newPairingClient().newCall(request).execute().use { response ->
+                assertEquals(400, response.code)
+                assertTrue(response.body!!.string().contains("updateRequired"))
+            }
+            // Geçersiz parmak izi de kabul edilmez.
+            val badFp = JSONObject()
+                .put("id", pc.id).put("name", "Bilgisayar").put("platform", "windows")
+                .put("pin", pin).put("certFp", "not-a-fingerprint")
+                .put("commit", "00".repeat(32))
+                .toString().toRequestBody("application/json".toMediaTypeOrNull())
+            val request2 = Request.Builder().url("https://127.0.0.1:${server.listeningPort}/v1/pair").post(badFp).build()
+            Https.newPairingClient().newCall(request2).execute().use { response ->
+                assertEquals(400, response.code)
+                assertTrue(response.body!!.string().contains("badRequest"))
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    /** Kullanıcı doğrulama kodunu onaylamazsa eşleşme yapılmaz ve kayıt oluşmaz. */
+    @Test
+    fun pairingNeedsUserConfirmation() {
+        val dir = tempDir()
+        val phone = Identity.loadOrCreate(File(dir, "phone"), "Telefonum")
+        val pc = Identity.loadOrCreate(File(dir, "pc"), "Bilgisayar")
+        val peers = PeerStore.load(File(dir, "peers"))
+        val hooks = Recorder().apply { confirmCodes = false }
+        val server = ReceiveServer.start(phone, peers, DirSinkFactory(File(dir, "inbox")), hooks)
+        try {
+            val sender = Sender(Https.newPairingClient(), loopback, server.listeningPort, null)
+            sender.pairStart(pc)
+            val pin = hooks.pins.poll(5, TimeUnit.SECONDS)!!.second
+            sender.pair(pc, pin)
+            val rejected = assertThrows(Sender.Declined::class.java) { sender.confirmPair(pc) }
+            assertTrue(peers.all().isEmpty())
+        } finally {
+            server.stop()
+        }
+    }
+
+    /** Beş hatalı PIN'den sonra eşleşme 10 dakika kapatılır. */
+    @Test
+    fun wrongPinsAreLimited() {
+        val dir = tempDir()
+        val phone = Identity.loadOrCreate(File(dir, "phone"), "Telefonum")
+        val pc = Identity.loadOrCreate(File(dir, "pc"), "Bilgisayar")
+        val hooks = Recorder()
+        val server = ReceiveServer.start(phone, PeerStore.load(File(dir, "peers")), DirSinkFactory(File(dir, "inbox")), hooks)
+        try {
+            val sender = Sender(Https.newPairingClient(), loopback, server.listeningPort, null)
+            sender.pairStart(pc)
+            val pin = hooks.pins.poll(5, TimeUnit.SECONDS)!!.second
+            val wrong = if (pin == "000000") "111111" else "000000"
+            repeat(ReceiveServer.MAX_FAILED_PINS) {
+                assertEquals(401, assertThrows(SenderException::class.java) { sender.pair(pc, wrong) }.status)
+            }
+            // Altıncı hata sınırı aşar; sonrasında eşleşme başlatma bile reddedilir.
+            assertThrows(SenderException::class.java) { sender.pair(pc, wrong) }
+            val blocked = assertThrows(SenderException::class.java) { sender.pairStart(pc) }
+            assertEquals(429, blocked.status)
         } finally {
             server.stop()
         }

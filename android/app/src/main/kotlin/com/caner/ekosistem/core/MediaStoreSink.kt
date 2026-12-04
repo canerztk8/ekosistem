@@ -3,14 +3,25 @@ package com.caner.ekosistem.core
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.net.Uri
+import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
+import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 
-/** Alınan dosyaları MediaStore'a yazar: resimler Galeri'de, diğerleri İndirilenler/Ekosistem altında. */
-class MediaStoreSinkFactory(private val resolver: ContentResolver) : ReceiveServer.SinkFactory {
+/**
+ * Alınan dosyaları MediaStore'a yazar: resimler Galeri'de, diğerleri İndirilenler/Ekosistem altında.
+ * `storageDir` boş alan denetimi için kullanılır (dosyalar paylaşılan depolamaya gider).
+ */
+class MediaStoreSinkFactory(
+    private val resolver: ContentResolver,
+    private val storageDir: File = Environment.getExternalStorageDirectory(),
+) : ReceiveServer.SinkFactory {
     override fun create(name: String, mime: String, size: Long): ReceiveServer.Sink =
         MediaStoreSink(resolver, name, mime)
+
+    override fun freeBytes(): Long? = runCatching { StatFs(storageDir.path).availableBytes }.getOrNull()
 }
 
 class MediaStoreSink(
@@ -61,6 +72,23 @@ class MediaStoreSink(
     override fun location(): String = uri.toString()
 
     companion object {
+        /**
+         * Uygulama çökmesi ya da işlemi öldürülmesi nedeniyle `IS_PENDING=1` kalan satırları siler.
+         * Yalnızca bu uygulamanın klasörlerindeki (…/Ekosistem) satırlara dokunur; diğer uygulamaların
+         * bekleyen kayıtları kendi işlemleri tamamlanana kadar kalır.
+         */
+        fun deleteOrphans(resolver: ContentResolver) {
+            for ((collection, path) in COLLECTIONS) {
+                runCatching {
+                    resolver.delete(
+                        collection,
+                        "${MediaStore.MediaColumns.IS_PENDING}=1 AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?",
+                        arrayOf(path),
+                    )
+                }
+            }
+        }
+
         fun collection(mime: String): Uri = when {
             mime.startsWith("image/") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             mime.startsWith("video/") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
@@ -74,5 +102,13 @@ class MediaStoreSink(
             mime.startsWith("audio/") -> "Music/Ekosistem"
             else -> "Download/Ekosistem"
         }
+
+        /** MediaStore, RELATIVE_PATH değerini sonunda `/` olacak biçimde saklar. */
+        private val COLLECTIONS = listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Pictures/Ekosistem/",
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "Movies/Ekosistem/",
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "Music/Ekosistem/",
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI to "Download/Ekosistem/",
+        )
     }
 }

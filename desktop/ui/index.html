@@ -76,6 +76,12 @@
           </div>
           <ul id="selected-list"></ul>
         </div>
+        <h2 data-i18n="sendTextTitle">Or send text or a link</h2>
+        <textarea id="text-input" rows="3" maxlength="20000" placeholder="Type or paste text or a link"></textarea>
+        <div class="textsend-actions">
+          <button id="text-paste" type="button" class="ghost" data-i18n="paste">Paste</button>
+          <span class="hint" data-i18n="sendTextHint">Click "Send text" next to a device below. The text is copied to the clipboard there; a link can be opened with one click.</span>
+        </div>
         <h2 data-i18n="sendTo">Send to</h2>
         <div id="send-devices" class="devices"></div>
         <p class="hint" data-i18n="sendHint">The Ekosistem app must be open on the other device and both devices must be on the same Wi-Fi.</p>
@@ -113,6 +119,8 @@
           </label>
           <label class="check"><input type="checkbox" id="s-autostart"> <span data-i18n="autostart">Start at login</span></label>
           <label class="check"><input type="checkbox" id="s-ask"> <span data-i18n="askBeforeAccept">Ask before every transfer</span></label>
+          <label class="check"><input type="checkbox" id="s-explorer"> <span data-i18n="explorerMenu">Add "Send with Ekosistem" to the right-click menu</span></label>
+          <p class="hint small" data-i18n="explorerHint">Right-click a file in File Explorer and choose Ekosistem (in Windows 11, under "Show more options"). The "Send to" menu lists Ekosistem as well.</p>
           <div class="row">
             <button class="primary" type="submit" data-i18n="save">Save</button>
             <span id="s-status" class="status"></span>

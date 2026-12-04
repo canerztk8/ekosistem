@@ -163,10 +163,12 @@ pub fn hasher_digest(hasher: &Arc<Mutex<Sha256>>) -> String {
     hex::encode(hasher.lock().unwrap().clone().finalize())
 }
 
-/// `ad.part` yolunu üretir.
+/// Yarım dosyanın yolu (`ad.ekosistem-part`). Uzantı uygulamaya özgüdür; `.part` tarayıcıların
+/// da kullandığı bir ad olduğu için indirme klasörü değiştirilirse yanlışlıkla silinmesin.
 pub fn part_path_for(final_path: &Path) -> PathBuf {
     let mut s = final_path.as_os_str().to_os_string();
-    s.push(".part");
+    s.push(".");
+    s.push(crate::server::PART_EXT);
     PathBuf::from(s)
 }
 
@@ -197,10 +199,16 @@ where
     let mut writer =
         HashingWriter::new(tokio::io::BufWriter::with_capacity(256 * 1024, file));
 
+    let mut received: u64 = 0;
     let result: anyhow::Result<()> = async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
+            // Bildirilen boyut aşılırsa akışın kalanı okunmaz; disk yükleninceye dek beklenmez.
+            if desc.size > 0 && received + chunk.len() as u64 > desc.size {
+                anyhow::bail!("size mismatch: expected {} bytes, received more", desc.size);
+            }
             tokio::io::AsyncWriteExt::write_all(&mut writer, &chunk).await?;
+            received += chunk.len() as u64;
         }
         tokio::io::AsyncWriteExt::flush(&mut writer).await?;
         Ok(())

@@ -7,13 +7,16 @@
 //! ```
 //!
 //! `send-start`: karşı taraftan eşleşme ister (karşı taraf PIN'i gösterir, bu araç PIN'i beklemez).
-//! `send`: PIN ile eşleşir ve dosyayı gönderir. Kimlik `<dir>` içinde saklanır.
+//! `send`: PIN ile eşleşmeyi başlatır, doğrulama kodunu otomatik onaylar ve dosyayı gönderir.
+//! Kimlik `<dir>` içinde saklanır.
 //! `recv`: masaüstü uygulamasının kullandığı sunucuyu ayağa kaldırır; PIN'i `<dir>/pin.txt`,
-//! alınan dosyaları `<dir>/received.txt` dosyasına yazar.
+//! doğrulama kodunu `<dir>/code.txt` dosyasına yazar (kodu otomatik onaylar), alınan dosyaları
+//! `<dir>/received.txt` dosyasına yazar.
 
 use ekosistem_core::client::OutgoingFile;
 use ekosistem_core::transfer::ReceivedFile;
 use ekosistem_core::*;
+use futures_util::future::BoxFuture;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -27,6 +30,13 @@ struct FileHooks {
 impl UiHooks for FileHooks {
     fn on_pair_request(&self, _peer_name: &str, pin: &str) {
         let _ = std::fs::write(self.dir.join("pin.txt"), pin);
+    }
+
+    /// Bu araçta kullanıcı yoktur: kod dosyaya yazılır ve otomatik onaylanır. Yalnızca
+    /// birlikte çalışabilirlik testi içindir; gerçek uygulamada kodu kullanıcı görür.
+    fn confirm_pair<'a>(&'a self, peer_name: &'a str, code: &'a str) -> BoxFuture<'a, bool> {
+        let _ = std::fs::write(self.dir.join("code.txt"), format!("{peer_name}\n{code}"));
+        Box::pin(async move { true })
     }
 
     fn on_received(&self, peer_name: &str, files: &[ReceivedFile]) {
@@ -60,8 +70,9 @@ async fn main() -> anyhow::Result<()> {
             let file = PathBuf::from(opt(6).unwrap());
             let me = Identity::load_or_create(&dir, "Rust-Bilgisayar")?;
             let mut client = Client::unpinned(ip, port)?;
-            let resp = client.pair(&me, &pin).await?;
-            client.peer = resp.to_peer();
+            let mut pairing = Pairing::generate()?;
+            client.pair(&me, &pin, &mut pairing).await?;
+            client.peer = client.confirm_pair(&me, pairing).await?;
             let summary = client.send_files(&[OutgoingFile::new(&file)], |_| {}).await?;
             println!("sent {} files, {} bytes", summary.files.len(), summary.total_bytes);
         }

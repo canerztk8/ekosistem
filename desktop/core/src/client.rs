@@ -6,6 +6,7 @@
 use crate::protocol::*;
 use crate::transfer::{hasher_digest, new_shared_hasher, HashingReader};
 use crate::util::sha256_hex;
+use crate::pairing::{Ephemeral, PairVerifyRequest};
 use crate::{CancelFlag, Cancelled, Identity, Peer};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::CONTENT_LENGTH;
@@ -157,6 +158,39 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
+/// Eşleşmeyi başlatan tarafın durumu: anlık anahtar, taahhüt ve alınan yanıt.
+pub struct Pairing {
+    ephemeral: Ephemeral,
+    commit: String,
+    accepted: Option<(PairResponse, [u8; 32], [u8; 32])>,
+}
+
+impl Pairing {
+    pub fn generate() -> Result<Self> {
+        let ephemeral = Ephemeral::generate()
+            .map_err(|e| anyhow!("could not generate a pairing key: {e}"))?;
+        let commit = hex::encode(ephemeral.commit());
+        Ok(Self {
+            ephemeral,
+            commit,
+            accepted: None,
+        })
+    }
+
+    /// Taahhüt; `/v1/pair` ve `/v1/pair/verify` isteklerinde aynen gönderilir.
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    pub fn public_key(&self) -> &[u8] {
+        self.ephemeral.public_key()
+    }
+
+    pub fn nonce(&self) -> &[u8; 32] {
+        self.ephemeral.nonce()
+    }
+}
+
 pub struct Client {
     http: HttpClient,
     base: String,
@@ -238,9 +272,28 @@ impl Client {
         let status = resp.status();
         let text = resp.text().await.map_err(Self::friendly)?;
         if status == StatusCode::CONFLICT {
+            if path.ends_with("/pair/verify") {
+                bail!("the other device declined the pairing");
+            }
             return Err(anyhow!(Declined));
         }
         if !status.is_success() {
+            // Karşı tarafın makine adlı hataları kullanıcı için açıkça çevrilir.
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                match v.get("error").and_then(|e| e.as_str()) {
+                    Some("updateRequired") => {
+                        bail!("the other device runs an older Ekosistem; update it to pair")
+                    }
+                    Some("insufficientStorage") => bail!(
+                        "not enough free space on the other device{}",
+                        v.get("message")
+                            .and_then(|m| m.as_str())
+                            .map(|m| format!(" ({m})"))
+                            .unwrap_or_default()
+                    ),
+                    _ => {}
+                }
+            }
             bail!("the other device returned {}: {text}", status.as_u16());
         }
         serde_json::from_str(&text).with_context(|| format!("invalid response: {text}"))
@@ -276,19 +329,81 @@ impl Client {
         Ok(())
     }
 
-    pub async fn pair(&self, me: &Identity, pin: &str) -> Result<PairResponse> {
-        self.call(
-            Method::POST,
-            "/v1/pair",
-            Some(&PairRequest {
-                id: me.id.clone(),
-                name: me.name.clone(),
-                platform: crate::PLATFORM.to_string(),
-                pin: pin.trim().to_string(),
-                cert_fp: me.fingerprint.clone(),
-            }),
-        )
-        .await
+    /// Doğru PIN'i gönderir (taahhütle) ve karşı tarafın anlık anahtarını alır. Dönen değer iki
+    /// ekranda gösterilecek doğrulama kodudur; eşleşme [`Client::confirm_pair`] ile tamamlanır.
+    pub async fn pair(&self, me: &Identity, pin: &str, pairing: &mut Pairing) -> Result<String> {
+        let resp: PairResponse = self
+            .call(
+                Method::POST,
+                "/v1/pair",
+                Some(&PairRequest {
+                    id: me.id.clone(),
+                    name: me.name.clone(),
+                    platform: crate::PLATFORM.to_string(),
+                    pin: pin.trim().to_string(),
+                    cert_fp: me.fingerprint.clone(),
+                    commit: pairing.commit.clone(),
+                }),
+            )
+            .await?;
+        if !crate::pairing::is_fingerprint(&resp.cert_fp) {
+            bail!("the other device did not present a valid certificate fingerprint");
+        }
+        let acceptor_key = crate::pairing::parse_hex::<65>(&resp.public_key)
+            .ok_or_else(|| anyhow!("invalid public key in the pairing response"))?;
+        let acceptor_nonce = crate::pairing::parse_hex::<32>(&resp.nonce)
+            .ok_or_else(|| anyhow!("invalid nonce in the pairing response"))?;
+        let shared = pairing
+            .ephemeral
+            .agree(&acceptor_key)
+            .map_err(|_| anyhow!("the other device's pairing key is invalid"))?;
+        let code = crate::pairing::code(
+            &shared,
+            pairing.ephemeral.nonce(),
+            &acceptor_nonce,
+            &me.fingerprint,
+            &resp.cert_fp,
+        );
+        pairing.accepted = Some((resp, acceptor_nonce, shared));
+        Ok(code)
+    }
+
+    /// Kullanıcı iki ekrandaki kodun aynı olduğunu gördükten sonra çağrılır. Karşı taraf
+    /// onaylarsa eşleşmiş cihaz kaydı döner; sır iki tarafta da aynı girdilerden türetilir.
+    pub async fn confirm_pair(&self, me: &Identity, pairing: Pairing) -> Result<Peer> {
+        let (resp, acceptor_nonce, shared) = pairing
+            .accepted
+            .ok_or_else(|| anyhow!("pairing was not started"))?;
+        let _: PairVerifyResponse = self
+            .call(
+                Method::POST,
+                "/v1/pair/verify",
+                Some(&PairVerifyRequest {
+                    id: me.id.clone(),
+                    commit: pairing.commit.clone(),
+                    public_key: hex::encode(pairing.ephemeral.public_key()),
+                    nonce: hex::encode(pairing.ephemeral.nonce()),
+                }),
+            )
+            .await?;
+        let secret = crate::pairing::secret(
+            &shared,
+            pairing.ephemeral.nonce(),
+            &acceptor_nonce,
+            &me.fingerprint,
+            &resp.cert_fp,
+            &me.id,
+            &resp.id,
+        );
+        Ok(Peer {
+            id: resp.id,
+            name: resp.name,
+            platform: resp.platform,
+            fingerprint: resp.cert_fp,
+            secret,
+            paired_at: crate::util::now_millis(),
+            alias: None,
+        })
     }
 
     /// Dönen: (karşı tarafın hesapladığı özet, bizim hesapladığımız özet).
@@ -300,10 +415,15 @@ impl Client {
         on_progress: Option<Box<dyn FnMut(u64) + Send>>,
         cancel: &CancelFlag,
     ) -> Result<(String, String)> {
-        let len = tokio::fs::metadata(&file.path).await?.len();
+        let len = tokio::fs::metadata(&file.path)
+            .await
+            .with_context(|| format!("{} could not be read", file.path.display()))?
+            .len();
         let (hasher, read) = new_shared_hasher();
         let reader = HashingReader::new(
-            tokio::fs::File::open(&file.path).await?,
+            tokio::fs::File::open(&file.path)
+                .await
+                .with_context(|| format!("{} could not be read", file.path.display()))?,
             hasher.clone(),
             read.clone(),
             on_progress,
@@ -324,7 +444,8 @@ impl Client {
                 if cancel.is_cancelled() {
                     anyhow!(Cancelled)
                 } else {
-                    Self::friendly(e)
+                    // Dosya gönderim sırasında kaybolabilir; hata dosya adı ile bildirilir.
+                    anyhow!("'{}' could not be sent: {}", file.name, Self::friendly(e))
                 }
             })?;
         let status = resp.status();
@@ -399,11 +520,27 @@ impl Client {
         let result = self
             .send_prepared(&tid, files, &descs, &cancel, on_progress)
             .await;
-        if result.is_err() {
-            // Yarım ya da tamamlanmış dosyalar karşı tarafta kalmasın.
-            let _ = self.cancel(&tid).await;
+        if let Err(e) = &result {
+            // Kullanıcı iptali ya da bozuk ulaşma: karşı taraftaki her şey silinir. Ağ hatası
+            // (bağlantı koptu, süreç kapandı) ise tamamlanan dosyalar kalır ve "tamamlandı"
+            // bildirimiyle alıcı bunları listeler; %99'da kopan aktarım geri kalanı kaybetmesin.
+            let e = e.downcast_ref::<Cancelled>().is_some()
+                || format!("{e:#}").contains("arrived corrupted");
+            let _ = if e { self.cancel(&tid).await } else { self.finish(&tid).await };
         }
         result
+    }
+
+    /// Ağ hatasında tamamlanan dosyaların alıcıya bildirilmesini sağlar (`done`).
+    async fn finish(&self, transfer_id: &str) -> Result<()> {
+        let _: serde_json::Value = self
+            .call(
+                Method::POST,
+                &format!("/v1/transfer/{transfer_id}/done"),
+                None::<&()>,
+            )
+            .await?;
+        Ok(())
     }
 
     async fn send_prepared(
@@ -473,6 +610,34 @@ impl Client {
             )
             .await?;
         Ok(())
+    }
+
+    /// Serbest JSON çağrı (tanılama ve test için); kimlik doğrulaması diğer istekler gibidir.
+    pub async fn call_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        self.call::<serde_json::Value, serde_json::Value>(method, path, body).await
+    }
+
+    /// Ham bayt gövdesi ile PUT (tanılama ve test için); `Content-Length` gövde uzunluğudur.
+    pub async fn put_raw(&self, path: &str, body: Vec<u8>) -> Result<serde_json::Value> {
+        let resp = self
+            .http
+            .put(self.url(path))
+            .bearer_auth(&self.peer.secret)
+            .body(body)
+            .send()
+            .await
+            .map_err(Self::friendly)?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(Self::friendly)?;
+        if !status.is_success() {
+            bail!("the other device returned {}: {text}", status.as_u16());
+        }
+        Ok(serde_json::from_str(&text)?)
     }
 
     pub async fn send_clipboard(&self, text: &str) -> Result<()> {

@@ -45,6 +45,18 @@
     <string name="received_one">%1$s: \'%2$s\' alındı</string>
     <string name="received_many">%1$s: %2$d dosya alındı</string>
     <string name="clipboard_received">%1$s panoya metin gönderdi</string>
+    <string name="link_received">%1$s bir bağlantı gönderdi</string>
+    <string name="open_link">Bağlantıyı aç</string>
+    <string name="no_app_to_open_link">Bu bağlantıyı açan uygulama yok</string>
+
+    <!-- Uygulma içinden metin ya da bağlantı gönderme -->
+    <string name="send_text_title">Metin ya da bağlantı gönder</string>
+    <string name="send_text_hint">Bir metin ya da bağlantı yazın</string>
+    <string name="paste">Yapıştır</string>
+    <string name="clipboard_empty">Pano boş</string>
+    <string name="send_to_name">%1$s cihazına gönder</string>
+    <string name="text_sent">%1$s cihazına gönderildi ✓</string>
+    <string name="no_paired_devices">Önce bir bilgisayarla eşleşin; ardından buradan metin gönderebilirsiniz.</string>
     <string name="renamed">Cihaz yeniden adlandırıldı</string>
     <string name="rename_title">Cihazı yeniden adlandır</string>
     <string name="rename_hint">Bu ad yalnızca bu telefonda gösterilir. Boş bırakılırsa cihazın bildirdiği ad kullanılır.</string>
@@ -114,6 +126,19 @@
     <string name="err_declined">Karşı cihaz aktarımı reddetti</string>
     <string name="err_cancelled">Gönderim iptal edildi</string>
     <string name="err_unknown">Bir sorun oluştu</string>
+    <string name="err_busy">Bir aktarım zaten sürüyor; bitmesini bekleyin</string>
+    <string name="err_update">Karşı cihazda Ekosistem\'in eski sürümü çalışıyor; eşleşmek için güncelleyin</string>
+    <string name="err_no_space">Karşı cihazda yeterli boş alan yok</string>
+    <string name="identity_regenerated">Cihaz sertifikası okunamadığı için yenilendi. Cihazlarınızı yeniden eşleştirin.</string>
+    <string name="pair_verify_title">%1$s ekranında da bu kod mu var?</string>
+    <string name="pair_verify_hint">Yalnızca iki cihazda da aynı kod görünüyorsa eşleşin.</string>
+    <string name="pair_verify_yes">Evet, aynı kod</string>
+    <string name="pair_verify_no">Hayır</string>
+    <string name="pair_check_title">Kodu kontrol edin</string>
+    <string name="pair_check_text">%1$s ekranında da bu kod var mı? Yalnızca iki kod da aynıysa devam edin.</string>
+    <string name="pair_check_yes">Kod aynı, eşleş</string>
+    <string name="pair_check_no">Vazgeç</string>
+    <string name="pair_verify_rejected">Karşı cihaz doğrulama kodunu onaylamadı</string>
 
     <!-- Gönderim servisi bildirimleri -->
     <string name="notif_preparing">Hazırlanıyor</string>
@@ -123,4 +148,74 @@
     <string name="notif_failed">Gönderilemedi: %1$s</string>
     <string name="notif_cancelled">Gönderim iptal edildi</string>
     <string name="channel_name">Dosya aktarımı</string>
+    <string name="channel_receive">Gelen dosyalar</string>
+    <string name="channel_received">Dosya geldi bildirimleri</string>
+    <string name="notif_receiving">Dosya alınıyor…</string>
+
+    <!-- Arka planda al: ayar, bildirim ve kurulum rehberi -->
+    <string name="background_receive">Arka planda al</string>
+    <string name="channel_listen">Arka planda alma</string>
+    <string name="notif_listening">Dinleniyor: bilgisayar bu telefona dosya gönderebilir</string>
+    <string name="bg_service_failed">Arka planda alma bu telefonda başlatılamadı</string>
+    <string name="bg_setup_title">Arka planda almayı kur</string>
+    <string name="bg_setup_intro">Telefon erişilebilir kalsın diye bunları bir kez yapın. Yoksa ekran kapalıyken Android ya da telefonun sistemi Ekosistem\'i durdurabilir.</string>
+    <string name="bg_step_autostart">Otomatik başlatma: Açık</string>
+    <string name="bg_step_autostart_why">Telefon yeniden başladıktan sonra dinleme yeniden başlasın.</string>
+    <string name="bg_step_battery">Pil tasarrufu: Kısıtlama yok</string>
+    <string name="bg_step_battery_why">Uygulama arka planda durdurulmasın.</string>
+    <string name="bg_step_lock">Ekosistem\'i son uygulamalar listesinde kilitleyin</string>
+    <string name="bg_step_lock_why">Son uygulamalar listesinde Ekosistem kartını basılı tutup kilit simgesine dokunun. Yoksa kartı kaydırıp kapattığınızda dinleme durur.</string>
+    <string name="bg_step_ignore_opt">Pil kısıtlaması olmadan çalışmaya izin ver</string>
+    <string name="bg_step_ignore_opt_why">Telefon boştayken de Ekosistem dinlemeye devam etsin.</string>
+    <string name="bg_step_done">Yapıldı</string>
+    <string name="bg_step_allow">İzin ver</string>
+    <!-- Kamera ve belge tarayıcı -->
+    <string name="camera_button">Kamera</string>
+    <string name="scan_button">Belge tara</string>
+    <string name="scans_button">Taramalarım</string>
+    <string name="send">Gönder</string>
+    <string name="back">Geri</string>
+    <string name="retake">Yeniden çek</string>
+    <string name="discard">Sil</string>
+    <string name="rotate">Döndür</string>
+    <string name="flip_camera">Kamerayı çevir</string>
+    <string name="gallery">Galeri</string>
+    <string name="torch_on">Flaş aç</string>
+    <string name="torch_off">Flaş kapat</string>
+    <string name="camera_allow">Kameraya izin ver</string>
+    <string name="open_settings">Ayarları aç</string>
+    <string name="camera_permission_rationale">Fotoğraf çekmek ve belge taramak için kamera gerekir. Fotoğraf yalnızca onayladıktan sonra gönderilir.</string>
+    <string name="camera_failed">Kamera hatası: %1$s</string>
+    <string name="photo_confirm_hint">Bu fotoğraf bilgisayara gönderilsin mi? Telefona kaydedilmez.</string>
+    <string name="send_photo">Fotoğrafı gönder</string>
+    <string name="scan_hint">Belgeyi çerçeve içine sığdırın, sonra deklanşöre dokunun.</string>
+    <string name="scan_pages_so_far">%1$d sayfa eklendi</string>
+    <string name="scan_edit_title">Köşeleri ayarla</string>
+    <string name="scan_preview_title">Önizleme</string>
+    <string name="scan_drag_hint">Köşeleri sürükleyerek sayfaya oturtun</string>
+    <string name="scan_apply">Uygula</string>
+    <string name="scan_adjust">Düzelt</string>
+    <string name="scan_page_done">Sayfa tamam</string>
+    <string name="filter_original">Orijinal</string>
+    <string name="filter_enhance">Canlı renk</string>
+    <string name="filter_grayscale">Gri tonlama</string>
+    <string name="filter_black_white">Siyah-beyaz</string>
+    <string name="filter_lighten">Aydınlat</string>
+    <string name="filter_sepia">Sepya</string>
+    <string name="scan_review_title">Taramayı kaydet</string>
+    <string name="scan_title_label">Belge adı</string>
+    <string name="scan_default_title">Tarama %1$s</string>
+    <string name="scan_page_count">%1$d sayfa</string>
+    <string name="scan_add_page">Sayfa ekle</string>
+    <string name="scan_delete_page_title">Sayfa silinsin mi?</string>
+    <string name="scan_delete_page_text">%1$d. sayfa bu taramadan kaldırılacak.</string>
+    <string name="scan_saving_page">Kaydediliyor… sayfa %1$d / %2$d</string>
+    <string name="scan_save_failed">Kaydedilemedi: %1$s</string>
+    <string name="save_and_send">Kaydet ve gönder</string>
+    <string name="scans_title">Taramalarım</string>
+    <string name="scans_empty">Henüz tarama yok. Ana ekranda \"Belge tara\"ya dokunun.</string>
+    <string name="scan_meta">%1$d sayfa · %2$s</string>
+    <string name="scan_page_number">Sayfa %1$d</string>
+    <string name="scan_recognized_text">Tanınan metin</string>
+    <string name="scan_delete_confirm">\"%1$s\" silinsin mi? PDF ve sayfaları telefondan kaldırılır.</string>
 </resources>

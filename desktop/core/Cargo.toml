@@ -1,6 +1,6 @@
 [package]
 name = "ekosistem-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Ekosistem dosya aktarım çekirdeği: kimlik, eşleşme, HTTPS sunucu/istemci, keşif"
 
@@ -16,6 +16,7 @@ log = "0.4"
 mdns-sd = "0.13"
 rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-no-provider"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,6 +25,10 @@ socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "fs", "sync", "time", "macros"] }
 tokio-util = { version = "0.7", features = ["io"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+# Yalnızca `GetDiskFreeSpaceExW` için (indirme klasöründe boş yer denetimi).
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -9,8 +9,17 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- "Arka planda al" servisi: telefondaki dış cihaz bağlantısı (yerel ağ) türü; dataSync 6 saatle sınırlıdır. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- "Arka planda al" açıksa telefon açılınca ve uygulama güncellenince dinlemeyi yeniden başlatmak için. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- "Arka planda al" kurulumunda Android pil optimizasyonundan tek dokunuşla muafiyet istemek için. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- GitHub Releases'ten indirilen güncellemeyi kurmak için (Android 8+ kullanıcı onayı ister). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Uygulama içi kamera: fotoğraf çekme ve belge tarama. Kamerasız cihaza da kurulabilir. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
         android:name=".EkosistemApp"
@@ -49,9 +58,17 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <!-- Herhangi bir uygulamada metin seçilince çıkan menüde "Ekosistem": seçili metin
+                 paylaş menüsündeki gibi bilgisayarın panosuna gider. -->
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
 
-        <!-- İndirilen güncelleme APK'sını sistem yükleyicisine güvenle göstermek için. -->
+        <!-- İndirilen güncelleme APK'sını sistem yükleyicisine güvenle göstermek için; taranmış PDF'leri
+             başka uygulamalarla (aç, paylaş) paylaşmak için de kullanılır. -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.updates"
@@ -62,10 +79,46 @@
                 android:resource="@xml/update_paths" />
         </provider>
 
+        <!-- Uygulama içi kamera: fotoğraf (çek → onayla → bilgisayara gönder) ve belge tarama. -->
+        <activity
+            android:name=".ui.CameraActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.Ekosistem" />
+
+        <!-- Uygulamanın içindeki belge kitaplığı (Taramalarım). -->
+        <activity
+            android:name=".ui.ScanLibraryActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Ekosistem" />
+
         <!-- Aktarım sırasında uygulamadan ayrılılsa bile gönderim sürsün. -->
         <service
             android:name=".service.UploadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Dosya alırken Doze'a karşı: ekran kapalıyken de aktarım sürer, iş bitince durur. -->
+        <service
+            android:name=".service.ReceiveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- "Arka planda al" açıkken telefonu hep erişilebilir tutan kalıcı dinleyici. -->
+        <service
+            android:name=".service.ListenService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Telefon açılınca ya da uygulama güncellenince arka plan dinlemesini sürdürür. -->
+        <receiver
+            android:name=".service.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

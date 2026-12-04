@@ -1,9 +1,46 @@
-//! Küçük yardımcılar: özet, rastgele değerler, dosya adı temizleme.
+//! Küçük yardımcılar: özet, rastgele değerler, dosya adı temizleme, dayanıklı dosya yazımı.
 
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+/// Önce geçici dosyaya yazar, sonra adını değiştirir. Elektrik kesilirse ya da süreç ölürse
+/// yarım bir dosya yerine önceki tam hâl kalır.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// JSON dosyasını okur. Ayrıştırılamıyorsa dosyayı `*.corrupt-<zaman>` adıyla kenara alır ve
+/// `None` döner; uygulama bozuk bir ayar dosyası yüzünden açılmaz hâle gelmez.
+pub fn read_json_or_quarantine<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<T>(&text) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let aside = PathBuf::from(format!(
+                "{}.corrupt-{}",
+                path.display(),
+                now_millis()
+            ));
+            log::error!("{} okunamadı ({e}); {} içine taşındı ve yeniden oluşturulacak",
+                path.display(), aside.display());
+            let _ = std::fs::rename(path, aside);
+            None
+        }
+    }
+}
+
+/// İki sırrın karşılaştırması; süre farkından sır hakkında bilgi sızdırmaz.
+pub fn secret_equals(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
 
 /// SHA-256 özeti, küçük harf onaltılık.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -35,7 +72,7 @@ pub fn sanitize_file_name(name: &str) -> String {
     let mut out: String = base
         .chars()
         .map(|ch| {
-            if ch.is_control() || r#"<>:"/\|?*"#.contains(ch) {
+            if is_unsafe_name_char(ch) {
                 '_'
             } else {
                 ch
@@ -67,18 +104,56 @@ pub fn sanitize_file_name(name: &str) -> String {
     out
 }
 
+/// Denetim karakterleri, Windows'un yasakladığı işaretler ve kullanıcıyı yanıltan biçim
+/// karakterleri (sağdan sola zorlaması `U+202E`, sıfır genişlikli karakterler) dosya adına girmez.
+fn is_unsafe_name_char(ch: char) -> bool {
+    ch.is_control()
+        || r#"<>:"/\|?*"#.contains(ch)
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}'
+        )
+}
+
 /// Windows'un aygıt adları olarak ayırdığı adlar (CON, NUL, COM1..COM9, LPT1..LPT9).
+/// Windows üst simge rakamları da (COM¹, LPT²) aygıt adı sayar; bu yüzden yalnız ASCII'ye güvenilmez.
 fn is_reserved_windows_name(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
+    let upper = stem.to_uppercase();
     if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
         return true;
     }
     let numbered = |prefix: &str| {
-        upper.len() == 4
-            && upper.starts_with(prefix)
-            && upper[3..].bytes().all(|b| b.is_ascii_digit())
+        let rest = upper.strip_prefix(prefix);
+        match rest {
+            Some(rest) => rest.chars().count() == 1 && rest.chars().all(|c| c.is_numeric()),
+            None => false,
+        }
     };
     numbered("COM") || numbered("LPT")
+}
+
+/// Klasörün bulunduğu diskte çağıran kullanıcı için kullanılabilir bayt sayısı.
+/// Windows dışında ya da öğrenilemezse `None` (denetim atlanır).
+#[cfg(windows)]
+pub fn available_bytes(dir: &Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut free: u64 = 0;
+    // SAFETY: `wide` geçerli, null ile biten bir dizidir; diğer işaretçiler null bırakılabilir.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free as *mut u64 as *mut _,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+pub fn available_bytes(_dir: &Path) -> Option<u64> {
+    None
 }
 
 /// Aynı adlı dosya varsa `ad (2).uzanti` biçiminde benzersiz bir ad üretir.
@@ -114,6 +189,13 @@ mod tests {
         assert_eq!(sanitize_file_name("klasor\\ad: ile?.jpg"), "ad_ ile_.jpg");
         assert_eq!(sanitize_file_name("  ...  "), "file");
         assert_eq!(sanitize_file_name("CON.txt"), "_CON.txt");
+        // Windows üst simge rakamlarını da aygıt adı sayar.
+        assert_eq!(sanitize_file_name("COM¹.txt"), "_COM¹.txt");
+        assert_eq!(sanitize_file_name("lpt²"), "_lpt²");
+        assert_eq!(sanitize_file_name("COM10.txt"), "COM10.txt");
+        // Sağdan sola zorlaması ve sıfır genişlikli karakterler adı yanıltmak için kullanılamaz.
+        assert_eq!(sanitize_file_name("fatura\u{202E}fdp.exe"), "fatura_fdp.exe");
+        assert_eq!(sanitize_file_name("a\u{200B}b\u{FEFF}.txt"), "a_b_.txt");
     }
 
     #[test]

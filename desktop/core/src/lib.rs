@@ -4,6 +4,7 @@
 pub mod client;
 pub mod discovery;
 pub mod identity;
+pub mod pairing;
 pub mod peers;
 pub mod protocol;
 pub mod server;
@@ -11,12 +12,15 @@ pub mod settings;
 pub mod transfer;
 pub mod util;
 
-pub use client::{Client, Declined, OutgoingFile, SendProgress};
+pub use client::{Client, Declined, OutgoingFile, Pairing, SendProgress};
 pub use discovery::{Device, Discovery, DiscoveryEvent};
 pub use identity::Identity;
+pub use pairing::Ephemeral;
 pub use peers::{Peer, PeerStore};
-pub use protocol::{FileDesc, PROTOCOL_VERSION};
-pub use server::{bind_listener, serve, ApiError, Core, UiHooks};
+pub use protocol::{FileDesc, MAX_FILE_NAME_CHARS, MAX_JSON_BODY_BYTES, PROTOCOL_VERSION};
+pub use server::{
+    bind_listener, serve, ApiError, Core, UiHooks, MAX_PAIR_STARTS_PER_IP, PART_EXT,
+};
 pub use settings::{Settings, SettingsData};
 pub use transfer::{CancelFlag, Cancelled, ReceivedFile};
 

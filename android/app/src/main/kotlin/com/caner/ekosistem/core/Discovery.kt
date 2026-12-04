@@ -37,6 +37,9 @@ data class Device(
 /**
  * Keşif: Android'in yerleşik mDNS'ini (NsdManager) hem kayıt hem tarama için kullanır,
  * ayrıca UDP yayın duyuruları (43111) ile yedeklendi. Yalnızca ekran açıkken çalışır.
+ *
+ * `registerService` false ise telefon mDNS'e buradan kaydedilmez; kaydı "Arka planda al" servisi
+ * tutar (ikisi aynı anda kaydolursa ekran kapanınca bilgisayar telefonu bir süre listeden düşürür).
  */
 class Discovery(
     private val context: Context,
@@ -45,9 +48,12 @@ class Discovery(
     private val peers: PeerStore,
     private val onFound: (Device) -> Unit,
     private val onLost: (Device) -> Unit,
+    private val registerService: Boolean = true,
 ) {
     private val nsd: NsdManager by lazy { context.getSystemService(Context.NSD_SERVICE) as NsdManager }
     private val known = ConcurrentHashMap<String, Device>()
+    /** UDP ile görülen cihazların son görülme zamanı; mDNS ile çözülenler zaman aşımına uğramaz. */
+    private val lastSeen = ConcurrentHashMap<String, Long>()
     private val resolvedNames = ConcurrentHashMap<String, String>() // serviceName -> id
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
@@ -58,6 +64,7 @@ class Discovery(
     private var multicastLock: WifiManager.MulticastLock? = null
     private var scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var announceJob: Job? = null
+    private var expiryJob: Job? = null
 
     @Volatile
     private var running = false
@@ -65,15 +72,23 @@ class Discovery(
     fun start() {
         if (running) return
         running = true
-        registerNsd()
+        if (registerService) registration = registerNsd(context, identity, httpsPort)
         browseNsd()
         startUdp()
+        expiryJob = scope.launch {
+            while (isActive) {
+                delay(EXPIRY_CHECK_MS)
+                expireUdpDevices()
+            }
+        }
     }
 
     fun stop() {
         if (!running) return
         running = false
         setAnnouncing(false)
+        expiryJob?.cancel()
+        expiryJob = null
         registration?.let { runCatching { nsd.unregisterService(it) } }
         registration = null
         browser?.let { runCatching { nsd.stopServiceDiscovery(it) } }
@@ -83,6 +98,7 @@ class Discovery(
         multicastLock?.let { if (it.isHeld) runCatching { it.release() } }
         multicastLock = null
         known.clear()
+        lastSeen.clear()
         resolvedNames.clear()
         synchronized(resolveQueue) {
             resolveQueue.clear()
@@ -110,32 +126,6 @@ class Discovery(
 
     // ---- NSD (mDNS) ----
 
-    private fun registerNsd() {
-        val info = NsdServiceInfo().apply {
-            serviceName = "Ekosistem ${identity.name.take(20)} ${identity.id.take(4)}"
-            serviceType = Protocol.SERVICE_TYPE
-            setPort(httpsPort)
-            setAttribute("id", identity.id)
-            setAttribute("name", identity.name.take(60))
-            setAttribute("platform", Protocol.PLATFORM)
-            setAttribute("v", Protocol.VERSION.toString())
-        }
-        val listener = object : NsdManager.RegistrationListener {
-            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                Log.w(TAG, "mDNS kaydı başarısız: $errorCode")
-            }
-
-            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
-
-            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
-        }
-        registration = listener
-        runCatching { nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
-            .onFailure { Log.w(TAG, "mDNS kaydı başlatılamadı", it) }
-    }
-
     private fun browseNsd() {
         val listener = object : NsdManager.DiscoveryListener {
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -152,6 +142,7 @@ class Discovery(
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 val id = resolvedNames.remove(serviceInfo.serviceName) ?: return
+                lastSeen.remove(id)
                 known.remove(id)?.let { onLost(it) }
             }
         }
@@ -190,7 +181,7 @@ class Discovery(
                         val name = serviceInfo.attributes?.get("name")?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }
                             ?: serviceInfo.serviceName
                         val platform = serviceInfo.attributes?.get("platform")?.toString(Charsets.UTF_8) ?: ""
-                        report(id, name, platform, host, serviceInfo.port)
+                        report(id, name, platform, host, serviceInfo.port, viaMdns = true)
                     }
                 }
                 resolveNext()
@@ -238,7 +229,7 @@ class Discovery(
                 val hello = UdpHello.decode(buf, packet.length) ?: continue
                 if (hello.id == identity.id) continue
                 val host = pickHost(packet.address) ?: continue
-                report(hello.id, hello.name, hello.platform, host, hello.port)
+                report(hello.id, hello.name, hello.platform, host, hello.port, viaMdns = false)
                 if (!hello.reply) sendHello(InetSocketAddress(packet.address, Protocol.UDP_PORT))
             }
         }, "ekosistem-udp").apply {
@@ -263,12 +254,12 @@ class Discovery(
         }
     }
 
-    private fun report(id: String, name: String, platform: String, host: InetAddress, port: Int) {
+    private fun report(id: String, name: String, platform: String, host: InetAddress, port: Int, viaMdns: Boolean) {
         val peer = peers.get(id)
         val device = Device(
             id = id,
-            name = peer?.displayName ?: name,
-            platform = peer?.platform ?: platform,
+            name = peer?.displayName ?: Protocol.boundedName(name),
+            platform = peer?.platform ?: platform.take(16),
             host = host,
             port = port,
             paired = peer != null,
@@ -276,13 +267,69 @@ class Discovery(
             secret = peer?.secret,
         )
         known[id] = device
+        // mDNS cihazını kaybı `onServiceLost` bildirir; UDP cihazı duyuru kesilince zaman aşımıyla düşer.
+        lastSeen[id] = if (viaMdns) Long.MAX_VALUE else System.currentTimeMillis()
         onFound(device)
+    }
+
+    /** Son `UDP_EXPIRY_MS` içinde duyuru yapmayan UDP cihazlarını listeden düşürür. */
+    private fun expireUdpDevices() {
+        val now = System.currentTimeMillis()
+        for ((id, seen) in lastSeen) {
+            if (seen != Long.MAX_VALUE && now - seen > UDP_EXPIRY_MS) {
+                lastSeen.remove(id)
+                known.remove(id)?.let { onLost(it) }
+            }
+        }
     }
 
     companion object {
         private const val TAG = "Ekosistem.Discovery"
         private const val ANNOUNCE_INTERVAL_MS = 2_000L
+        /** Duyurular 2 saniyede bir yapılır; 90 saniye sessizlik cihazın gittiği anlamına gelir. */
+        private const val UDP_EXPIRY_MS = 90_000L
+        private const val EXPIRY_CHECK_MS = 15_000L
         private val BROADCAST: InetAddress = InetAddress.getByName("255.255.255.255")
+
+        /**
+         * Telefonu mDNS'e kaydeder. Kaydı sistemin yanıtlayıcısı yürütür: bilgisayarın sorguları
+         * uygulama uyanmadan yanıtlanır, bu yüzden arka planda da görünür kalır. Başarısızsa null.
+         */
+        fun registerNsd(context: Context, identity: Identity, httpsPort: Int): NsdManager.RegistrationListener? {
+            val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return null
+            val info = NsdServiceInfo().apply {
+                serviceName = "Ekosistem ${identity.name.take(20)} ${identity.id.take(4)}"
+                serviceType = Protocol.SERVICE_TYPE
+                setPort(httpsPort)
+                setAttribute("id", identity.id)
+                setAttribute("name", Protocol.boundedName(identity.name))
+                setAttribute("platform", Protocol.PLATFORM)
+                setAttribute("v", Protocol.VERSION.toString())
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    Log.w(TAG, "mDNS kaydı başarısız: $errorCode")
+                }
+
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
+
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
+            }
+            return try {
+                nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+                listener
+            } catch (e: Exception) {
+                Log.w(TAG, "mDNS kaydı başlatılamadı", e)
+                null
+            }
+        }
+
+        fun unregisterNsd(context: Context, listener: NsdManager.RegistrationListener?) {
+            val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+            listener?.let { runCatching { nsd.unregisterService(it) } }
+        }
 
         /** Bağlantı için adres seçimi: IPv4 yeğlenir; başarısızsa null. */
         fun pickHost(address: InetAddress): InetAddress? =

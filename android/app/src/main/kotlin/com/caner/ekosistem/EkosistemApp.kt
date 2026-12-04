@@ -13,16 +13,34 @@ import com.caner.ekosistem.core.Https
 import com.caner.ekosistem.core.Identity
 import com.caner.ekosistem.core.MediaStoreSink
 import com.caner.ekosistem.core.MediaStoreSinkFactory
+import com.caner.ekosistem.core.Pairing
 import com.caner.ekosistem.core.Peer
 import com.caner.ekosistem.core.PeerStore
 import com.caner.ekosistem.core.Protocol
 import com.caner.ekosistem.core.ReceiveServer
+import com.caner.ekosistem.core.scan.ScanStore
 import com.caner.ekosistem.core.Sender
+import com.caner.ekosistem.core.Util
+import com.caner.ekosistem.service.ListenService
+import com.caner.ekosistem.service.ReceiveService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class EkosistemApp : Application() {
     val container: Container by lazy { Container(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        // PDFBox yazı tipi kaynaklarını (CMap, glyph listeleri) assets'ten okur; aranabilir PDF için gerekli.
+        runCatching { com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(this) }
+    }
 }
 
 sealed interface ReceiverState {
@@ -33,6 +51,12 @@ sealed interface ReceiverState {
 data class Incoming(val peerName: String, val fileName: String, val received: Long, val size: Long)
 
 data class PairRequest(val peerName: String, val pin: String, val at: Long)
+
+/** Karşı cihaz PIN'i doğru girdi; doğrulama kodu ekranda gösterilir, kullanıcı onaylar ya da reddeder. */
+data class PairVerifyRequest(val peerName: String, val code: String, val at: Long)
+
+/** Panoya kopyalanan metin; içinde web bağlantısı varsa `link` ile açılması sunulur. */
+data class ClipboardNotice(val peerName: String, val link: String?)
 
 /** Alınan dosya; `receivedAt` dosyanın tamamen indiği andır (milisaniye). */
 data class ReceivedItem(
@@ -54,8 +78,30 @@ class Container(private val app: Application) {
     private val prefs = app.getSharedPreferences("ekosistem", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
 
+    /** Etkinlikten bağımsız işler (alıcıyı daha sonra kapatma vb.); ekran kapansa da sürer. */
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
     val identity: Identity by lazy { Identity.loadOrCreate(app.filesDir, deviceName()) }
     val peers: PeerStore by lazy { PeerStore.load(app.filesDir) }
+
+    /** Taranmış belgeler (uygulamanın özel alanında, `filesDir/scans`). */
+    val scans: ScanStore by lazy { ScanStore(File(app.filesDir, "scans")) }
+
+    private val _scansVersion = MutableStateFlow(0)
+
+    /** Belge kitaplığı değiştiğinde artar; listeler buna bakarak yenilenir. */
+    val scansVersion: StateFlow<Int> = _scansVersion
+
+    init {
+        // Çöken bir önceki oturumun yarım bıraktığı MediaStore satırları ve yarı kalan belge klasörleri temizlenir.
+        appScope.launch(Dispatchers.IO) {
+            runCatching { MediaStoreSink.deleteOrphans(app.contentResolver) }
+            runCatching { scans.cleanupOrphans() }
+        }
+        if (identity.regenerated) {
+            appScope.launch { _message.value = strings.getString(R.string.identity_regenerated) }
+        }
+    }
 
     private val _receiver = MutableStateFlow<ReceiverState>(ReceiverState.Off)
     val receiver: StateFlow<ReceiverState> = _receiver
@@ -69,8 +115,20 @@ class Container(private val app: Application) {
     private val _pairRequest = MutableStateFlow<PairRequest?>(null)
     val pairRequest: StateFlow<PairRequest?> = _pairRequest
 
+    private val _pairVerify = MutableStateFlow<PairVerifyRequest?>(null)
+    val pairVerify: StateFlow<PairVerifyRequest?> = _pairVerify
+
+    /** Doğrulama sorusunun yanıtı; sunucu iş parçacığı burada (en fazla 20 saniye) bekler. */
+    private var pairVerifyAnswer: CountDownLatch? = null
+
+    @Volatile
+    private var pairVerifyResult = false
+
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
+
+    private val _clipboard = MutableStateFlow<ClipboardNotice?>(null)
+    val clipboard: StateFlow<ClipboardNotice?> = _clipboard
 
     private val _upload = MutableStateFlow<UploadState>(UploadState.Idle)
     val upload: StateFlow<UploadState> = _upload
@@ -115,6 +173,15 @@ class Container(private val app: Application) {
         prefs.edit().putBoolean(KEY_AUTO_UPDATE, enabled).apply()
     }
 
+    // ---- arka planda alma ----
+
+    /** "Arka planda al" açık mı: ekran kapalıyken de bilgisayar dosya gönderebilir (varsayılan kapalı). */
+    fun backgroundReceiving(): Boolean = prefs.getBoolean(KEY_BACKGROUND, false)
+
+    fun setBackgroundReceiving(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BACKGROUND, enabled).apply()
+    }
+
     /** Son otomatik kontrolün zamanı; günde bir kez yeter. */
     fun lastUpdateCheck(): Long = prefs.getLong(KEY_LAST_UPDATE_CHECK, 0L)
 
@@ -122,15 +189,31 @@ class Container(private val app: Application) {
         prefs.edit().putLong(KEY_LAST_UPDATE_CHECK, System.currentTimeMillis()).apply()
     }
 
-    // ---- alıcı (yalnızca ekran açıkken) ----
+    // ---- alıcı (yalnızca ekran açıkken; "Arka planda al" açıkken her zaman) ----
 
-    fun startReceiver() {
-        if (server != null) return
-        try {
+    /** Ana ekran görünür mü: servis kapanırken alıcıyı kim kapatacak buna göre seçilir. */
+    private var screens = 0
+
+    fun screenShown() {
+        screens += 1
+    }
+
+    fun screenHidden() {
+        screens -= 1
+    }
+
+    val screenVisible: Boolean get() = screens > 0
+
+    /** Alıcıyı başlatır; zaten çalışıyorsa ya da başarılıysa true, başlatılamazsa false. */
+    fun startReceiver(): Boolean {
+        if (server != null) return true
+        return try {
             server = ReceiveServer.start(identity, peers, MediaStoreSinkFactory(app.contentResolver), hooks)
             _receiver.value = ReceiverState.On(receivePort)
+            true
         } catch (e: Exception) {
             _message.value = strings.getString(R.string.receiver_failed, e.message ?: "")
+            false
         }
     }
 
@@ -146,6 +229,18 @@ class Container(private val app: Application) {
             main.post { _pairRequest.value = PairRequest(peerName, pin, System.currentTimeMillis()) }
         }
 
+        /** Sunucu iş parçacığını kullanıcı yanıtlayana kadar (en fazla 20 saniye) bekletir. */
+        override fun onPairVerify(peerName: String, code: String): Boolean {
+            val latch = CountDownLatch(1)
+            pairVerifyResult = false
+            pairVerifyAnswer = latch
+            main.post { _pairVerify.value = PairVerifyRequest(peerName, code, System.currentTimeMillis()) }
+            val answered = runCatching { latch.await(Pairing.CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            main.post { _pairVerify.value = null }
+            pairVerifyAnswer = null
+            return answered && pairVerifyResult
+        }
+
         override fun onPaired(peer: Peer) {
             main.post {
                 _peersVersion.value += 1
@@ -158,11 +253,14 @@ class Container(private val app: Application) {
             main.post {
                 _incoming.value = null
                 _received.value = (files.map { ReceivedItem(peerName, it, at) } + _received.value).take(50)
-                _message.value = if (files.size == 1) {
+                val text = if (files.size == 1) {
                     strings.getString(R.string.received_one, peerName, files[0].name)
                 } else {
                     strings.getString(R.string.received_many, peerName, files.size)
                 }
+                _message.value = text
+                // Ekran kapalıyken mesaj şeridini kimse görmez; dosyanın indiği sistem bildirimiyle haber verilir.
+                if (!screenVisible) Notices.received(strings, text)
             }
         }
 
@@ -176,21 +274,32 @@ class Container(private val app: Application) {
         }
 
         override fun onClipboard(peerName: String, text: String) {
+            val notice = ClipboardNotice(peerName, Util.firstLink(text))
             main.post {
                 val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("Ekosistem", text))
-                _message.value = strings.getString(R.string.clipboard_received, peerName)
+                _clipboard.value = notice
+                if (!screenVisible) {
+                    Notices.clipboard(strings, strings.getString(R.string.clipboard_received, notice.peerName))
+                }
             }
         }
 
         override fun onProgress(peerName: String, fileName: String, received: Long, size: Long) {
             val current = _incoming.value
-            _incoming.value = if (current != null && current.fileName == fileName && current.peerName == peerName) {
-                current.copy(received = received)
-            } else {
-                Incoming(peerName, fileName, received, size)
-            }
+            val isNew = current == null || current.fileName != fileName || current.peerName != peerName
+            _incoming.value = if (!isNew) current.copy(received = received) else Incoming(peerName, fileName, received, size)
+            // İlk veri geldi: ekran kapansa bile (Doze) aktarım sürsün diye ön plan servisi başlatılır.
+            // Arka planda dinleme servisi çalışıyorsa kilitleri zaten o tutar; ikinci bir servise gerek yok.
+            if (isNew && !ListenService.running) ReceiveService.start(app)
         }
+    }
+
+    /** Doğrulama kodu sorusunun yanıtı (Evet/Hayır). */
+    fun answerPairVerify(confirmed: Boolean) {
+        pairVerifyResult = confirmed
+        pairVerifyAnswer?.countDown()
+        _pairVerify.value = null
     }
 
     // ---- alınan dosyalar ----
@@ -234,10 +343,10 @@ class Container(private val app: Application) {
     fun senderFor(device: Device): Sender {
         val fp = device.fingerprint
         val secret = device.secret
-        return if (device.paired && secret != null && !fp.isNullOrBlank()) {
-            Sender(Https.newClient(fp), device.host, device.port, secret)
+        return if (device.paired && secret != null && Protocol.isFingerprint(fp ?: "")) {
+            Sender(Https.newClient(fp!!), device.host, device.port, secret)
         } else {
-            Sender(Https.newClient(null), device.host, device.port, null)
+            Sender(Https.newPairingClient(), device.host, device.port, null)
         }
     }
 
@@ -253,6 +362,10 @@ class Container(private val app: Application) {
 
     fun consumeMessage() {
         _message.value = null
+    }
+
+    fun consumeClipboard() {
+        _clipboard.value = null
     }
 
     fun unpair(peer: Peer) {
@@ -295,10 +408,16 @@ class Container(private val app: Application) {
         prefs.edit().putStringSet(KEY_STATIC, set).apply()
     }
 
+    /** Belge kitaplığına bir değişiklik yapıldığını bildirir. */
+    fun bumpScans() {
+        _scansVersion.value += 1
+    }
+
     companion object {
         private const val KEY_NAME = "device_name"
         private const val KEY_AUTO_UPDATE = "auto_update_check"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
+        private const val KEY_BACKGROUND = "background_receive"
         private const val KEY_STATIC = "static_addresses"
     }
 }

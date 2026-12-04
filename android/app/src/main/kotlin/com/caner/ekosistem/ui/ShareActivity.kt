@@ -30,6 +30,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -40,6 +42,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,7 +76,10 @@ class ShareActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uris = extractUris(intent)
+        // Paylaş menüsünden metin (`EXTRA_TEXT`) ya da metin seçme menüsünden seçili metin
+        // (`EXTRA_PROCESS_TEXT`); ikisi de karşı cihazın panosuna gider.
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?: intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
         val mime = intent.type
         if (uris.isEmpty() && text.isNullOrBlank()) {
             finish()
@@ -92,6 +98,7 @@ class ShareActivity : ComponentActivity() {
             peers = container.peers,
             onFound = { device -> main.post { container.upsertDevice(device) } },
             onLost = { device -> main.post { container.removeDevice(device.id) } },
+            registerService = !container.backgroundReceiving(),
         )
         discovery = d
         d.start()
@@ -132,14 +139,29 @@ class SpeedMeter {
 @Composable
 fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: String?, onFinish: () -> Unit) {
     val devices by container.devices.collectAsStateWithLifecycle()
-    val upload by container.upload.collectAsStateWithLifecycle()
+    val reported by container.upload.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
     var pairing by remember { mutableStateOf<Device?>(null) }
     var addingAddress by remember { mutableStateOf(false) }
     var names by remember { mutableStateOf<List<String>>(emptyList()) }
     val meter = remember { SpeedMeter() }
     val speed = remember { mutableLongStateOf(0L) }
+    val busyMessage = stringResource(R.string.err_busy)
+    // Gönderim durumu uygulama geneli: kameradan ya da belge kitaplığından yapılan önceki gönderimin
+    // sonucu, bu paylaşımı da gönderilmiş gösterebilirdi. Bu ekran yalnızca kendi başlattığı gönderimi izler.
+    var started by rememberSaveable { mutableStateOf(false) }
+    val upload = if (started) reported else UploadState.Idle
+
+    /** Gönderimi başlatır; başka bir gönderim sürdüğü için başlamazsa bunu bildirir. */
+    fun startUpload(device: Device) {
+        if (UploadService.start(context, device, uris, text, mime)) {
+            started = true
+        } else {
+            scope.launch { snackbar.showSnackbar(busyMessage) }
+        }
+    }
 
     LaunchedEffect(Unit) {
         names = uris.map { displayName(context, it) }
@@ -183,6 +205,7 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
                 },
             )
         },
+        snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
             when (val state = upload) {
@@ -273,11 +296,7 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
                             ShareDeviceRow(
                                 device = device,
                                 onClick = {
-                                    if (device.paired) {
-                                        UploadService.start(context, device, uris, text, mime)
-                                    } else {
-                                        pairing = device
-                                    }
+                                    if (device.paired) startUpload(device) else pairing = device
                                 },
                             )
                         }
@@ -293,7 +312,7 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
             device = device,
             onPaired = { paired ->
                 container.upsertDevice(paired)
-                UploadService.start(context, paired, uris, text, mime)
+                startUpload(paired)
                 pairing = null
             },
             onDismiss = { pairing = null },

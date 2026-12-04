@@ -46,6 +46,9 @@ button:disabled { opacity: .5; cursor: default; }
 input[type="text"], input:not([type]) { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text); width: 100%; }
 input[readonly] { background: #f8fafc; }
 input.pin { font-size: 22px; letter-spacing: .4em; text-align: center; }
+textarea { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text); width: 100%; resize: vertical; min-height: 72px; max-height: 240px; }
+.textsend-actions { display: flex; gap: 10px; align-items: center; margin-top: 8px; }
+.textsend-actions .hint { margin: 0; }
 
 .drop { border: 2px dashed #b8c4d0; border-radius: var(--radius); padding: 26px; text-align: center; background: var(--card); transition: .15s; }
 .drop.over { border-color: var(--accent); background: #ecfdf5; }

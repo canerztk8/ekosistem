@@ -5,12 +5,14 @@
 use ekosistem_core::client::OutgoingFile;
 use ekosistem_core::{
     bind_listener, serve, CancelFlag, Cancelled, Client, Core, Device, Discovery,
-    DiscoveryEvent, FileDesc, Identity, Peer, PeerStore, ReceivedFile, Settings, UiHooks,
+    DiscoveryEvent, FileDesc, Identity, Pairing, Peer, PeerStore, ReceivedFile, Settings,
+    UiHooks,
 };
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,6 +26,8 @@ use tokio::sync::oneshot;
 
 mod i18n;
 mod windows;
+#[cfg(windows)]
+mod explorer;
 use i18n::{localize_error, tr};
 use windows::{show_band, show_main};
 
@@ -44,12 +48,19 @@ pub struct AppState {
     pub announcing: AtomicBool,
     pub devices: Mutex<HashMap<String, DeviceEntry>>,
     pub pending_accepts: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Doğrulama kodu gösterilmiş, kullanıcı onayı beklenen eşleşmeler (cihaz kimliğine göre).
+    pub pending_pairings: Mutex<HashMap<String, Pairing>>,
     pub last_band: Mutex<Option<Value>>,
     pub pending_tab: Mutex<Option<String>>,
     pub shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     pub exiting: AtomicBool,
     /// Sürmekte olan gönderim; iptal düğmesi bu bayrağı kaldırır.
     pub current_send: Mutex<Option<CancelFlag>>,
+    /// Ana pencere hazır olana dek bekletilen paylaşım dosyaları (sağ tık menüsü, "Gönder"
+    /// kısayolu, komut satırı); pencere açılınca `take_initial_paths` ile alınır.
+    pub pending_paths: Mutex<Vec<String>>,
+    /// Ana pencere sayfası `share-paths` olayını dinliyor mu. Pencere kapanınca sıfırlanır.
+    pub main_ready: AtomicBool,
 }
 
 impl AppState {
@@ -73,6 +84,30 @@ impl UiHooks for UiBridge {
             &self.app,
             json!({ "mode": "pairShow", "peerName": peer_name, "pin": pin }),
         );
+    }
+
+    /// Eşleşme doğrulama kodu banda yazılır; kullanıcı Evet/Hayır ile yanıt verir. Sunucu
+    /// tarafı 20 saniyede vazgeçer; burada da cevap gelmezse bekleyen kayıt temizlenir.
+    fn confirm_pair<'a>(&'a self, peer_name: &'a str, code: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            let state = self.app.state::<AppState>();
+            let request_id = uuid::Uuid::new_v4().simple().to_string();
+            state
+                .pending_accepts
+                .lock()
+                .unwrap()
+                .insert(request_id.clone(), tx);
+            show_band(
+                &self.app,
+                json!({ "mode": "pairVerify", "requestId": request_id, "peerName": peer_name, "code": code }),
+            );
+            let answered = tokio::time::timeout(Duration::from_secs(25), rx).await;
+            if answered.is_err() {
+                state.pending_accepts.lock().unwrap().remove(&request_id);
+            }
+            answered.ok().and_then(|r| r.ok()).unwrap_or(false)
+        })
     }
 
     fn ask_accept<'a>(&'a self, peer_name: &'a str, files: &'a [FileDesc]) -> BoxFuture<'a, bool> {
@@ -126,6 +161,13 @@ impl UiHooks for UiBridge {
 
     fn on_clipboard(&self, peer_name: &str, text: &str) {
         use tauri_plugin_clipboard_manager::ClipboardExt;
+        // Banda metnin kendisi değil, kısa bir önizleme ve varsa açılabilecek bağlantı gider.
+        let payload = json!({
+            "mode": "clipboard",
+            "peerName": peer_name,
+            "text": clipboard_preview(text),
+            "link": first_link(text),
+        });
         let app = self.app.clone();
         let text = text.to_string();
         tauri::async_runtime::spawn(async move {
@@ -133,11 +175,53 @@ impl UiHooks for UiBridge {
                 log::warn!("pano yazılamadı: {e}");
             }
         });
-        show_band(
-            &self.app,
-            json!({ "mode": "clipboard", "peerName": peer_name }),
-        );
+        show_band(&self.app, payload);
     }
+}
+
+/// Arayüzden gönderilebilecek ya da panodan alınıp kutuya konabilecek en uzun metin.
+const MAX_INPUT_CHARS: usize = 20_000;
+
+/// Alıcıların kabul ettiği en uzun metin; çekirdek sunucudaki `MAX_TEXT_CHARS` ile aynıdır.
+const MAX_SEND_CHARS: usize = 100_000;
+
+/// Metni tek satıra indirir ve ilk 120 karakterle sınırlar; bildirim bandında gösterilir.
+fn clipboard_preview(text: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(120).collect();
+    if out.len() < flat.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Metindeki ilk web bağlantısı. Yalnızca `http(s)://` ile başlayan adresler sayılır; cümle
+/// içine yazılmış bağlantının başındaki parantez ve sonundaki noktalama ayıklanır. Android'deki
+/// `Util.firstLink` ile aynı kuraldadır.
+fn first_link(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .map(|raw| {
+            let start = raw.trim_start_matches(['(', '<']);
+            start.trim_end_matches(|c: char| {
+                ".,;:!?\"'>]".contains(c) || (c == ')' && !raw.contains('('))
+            })
+        })
+        .find(|token| is_http_link(token))
+}
+
+fn is_http_link(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    rest.is_some_and(|rest| {
+        !rest.is_empty()
+            && !rest.starts_with('/')
+            && s.len() <= 2048
+            && !s
+                .chars()
+                .any(|c| c.is_control() || c == '"' || c == '<' || c == '>' || c == '`' || c == '\\')
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -163,6 +247,7 @@ struct SettingsView {
     download_dir: String,
     autostart: bool,
     ask_before_accept: bool,
+    explorer_menu: bool,
     static_addresses: Vec<String>,
     data_dir: String,
     version: &'static str,
@@ -183,6 +268,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         download_dir: s.download_dir,
         autostart: s.autostart,
         ask_before_accept: s.ask_before_accept,
+        explorer_menu: s.explorer_menu,
         static_addresses: s.static_addresses.clone(),
         data_dir: state.data_dir.to_string_lossy().to_string(),
         version: env!("CARGO_PKG_VERSION"),
@@ -398,9 +484,96 @@ fn open_download_dir(app: &AppHandle) {
     }
 }
 
+/// Komut satırındaki gönderim isteğini okur: `--send` bayrağı ve var olan dosya yolları
+/// (göreli yollar `cwd`'ye göre çözülür). Diğer bağımsız değişkenler yoksayılır. İlk bağımsız
+/// değişken (programın kendi adı) çağıran tarafından atlanmalıdır; o da var olan bir dosyadır.
+fn parse_share_args<I, S>(args: I, cwd: &Path) -> (bool, Vec<String>)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut send = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        let arg = arg.as_ref();
+        if arg == "--send" {
+            send = true;
+            continue;
+        }
+        let path = Path::new(arg);
+        let path = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+        // Klasör gönderilemez; yalnızca dosyalar seçime eklenir.
+        if path.is_file() {
+            paths.push(path.to_string_lossy().into_owned());
+        }
+    }
+    (send, paths)
+}
+
+/// Gezgin'den (sağ tık menüsü, "Gönder" kısayolu) ya da tepsi menüsünden gelen dosyaları
+/// gönderme ekranına koyar ve pencereyi öne getirir. Pencere henüz hazır değilse yollar
+/// bekletilir; sayfa açılınca `take_initial_paths` ile alır. Hazırsa `share-paths` olayı ile
+/// gönderilir. Aynı dosya iki yoldan da gelirse arayüz tekrarı atar.
+fn share_paths(app: &AppHandle, paths: Vec<String>) {
+    {
+        let state = app.state::<AppState>();
+        if !paths.is_empty() && !state.main_ready.load(Ordering::Relaxed) {
+            state.pending_paths.lock().unwrap().extend(paths.iter().cloned());
+        }
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.emit("share-paths", json!(paths));
+        }
+    }
+    show_main(app, "send");
+}
+
+/// Tepsi menüsü "Dosya gönder…": dosya seçici açılır, seçilenler gönderme ekranına konur.
+fn pick_and_share(app: &AppHandle) {
+    use tauri_plugin_dialog::DialogExt;
+    let handle = app.clone();
+    app.dialog().file().pick_files(move |picked| {
+        let Some(picked) = picked else { return };
+        let paths: Vec<String> = picked
+            .into_iter()
+            .filter_map(|p| p.into_path().ok())
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        share_paths(&handle, paths);
+    });
+}
+
+/// Gezgin entegrasyonunu (sağ tık fiili ve "Gönder" kısayolu) arka planda günceller; kısayol
+/// için PowerShell başlatılır, bu yüzden açılışı yavaşlatmamalı.
+#[cfg(windows)]
+fn apply_explorer_menu(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let enabled = state.core.settings.get().explorer_menu;
+    let lang = state.language();
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            log::warn!("program yolu okunamadı: {e}");
+            return;
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = explorer::apply(enabled, lang, &exe) {
+            log::warn!("Dosya Gezgini menüsü kaydedilemedi: {e}");
+        }
+    });
+}
+
 fn build_tray(app: &impl Manager<tauri::Wry>) -> tauri::Result<()> {
     let lang = app.state::<AppState>().language();
     let open = MenuItem::with_id(app, "open", tr(lang, "Open Ekosistem", "Ekosistem'i aç"), true, None::<&str>)?;
+    let send = MenuItem::with_id(
+        app,
+        "send",
+        tr(lang, "Send files…", "Dosya gönder…"),
+        true,
+        None::<&str>,
+    )?;
     let received = MenuItem::with_id(
         app,
         "received",
@@ -414,6 +587,7 @@ fn build_tray(app: &impl Manager<tauri::Wry>) -> tauri::Result<()> {
         &[
             &open,
             &PredefinedMenuItem::separator(app)?,
+            &send,
             &received,
             &PredefinedMenuItem::separator(app)?,
             &quit,
@@ -428,6 +602,7 @@ fn build_tray(app: &impl Manager<tauri::Wry>) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main(app, "send"),
+            "send" => pick_and_share(app),
             "received" => open_download_dir(app),
             "quit" => exit_app(app),
             _ => {}
@@ -469,6 +644,7 @@ async fn set_settings(
     download_dir: Option<String>,
     autostart: Option<bool>,
     ask_before_accept: Option<bool>,
+    explorer_menu: Option<bool>,
     language: Option<String>,
 ) -> Result<SettingsView, String> {
     let lang = state.language();
@@ -504,11 +680,19 @@ async fn set_settings(
             if let Some(a) = ask_before_accept {
                 s.ask_before_accept = a;
             }
+            if let Some(e) = explorer_menu {
+                s.explorer_menu = e;
+            }
             if let Some(l) = language.as_deref() {
                 s.language = l.to_string();
             }
         })
         .map_err(|e| e.to_string())?;
+    // Gezgin menüsündeki ad dile bağlıdır; dil ya da tercih değişince kayıt yenilenir.
+    #[cfg(windows)]
+    if explorer_menu.is_some() || language_changed {
+        apply_explorer_menu(&app);
+    }
     if let Some(a) = autostart {
         use tauri_plugin_autostart::ManagerExt;
         let result = if a {
@@ -634,22 +818,55 @@ async fn start_pair(state: tauri::State<'_, AppState>, device_id: String) -> Res
         .map_err(|e| localize_error(lang, &format!("{e:#}")))
 }
 
+/// PIN gönderilir; iki ekranda da aynı olması gereken doğrulama kodu döner. Eşleşme,
+/// kullanıcı kodu gördükten sonra [`confirm_pair`] ile tamamlanır.
 #[tauri::command]
 async fn complete_pair(
     state: tauri::State<'_, AppState>,
     device_id: String,
     pin: String,
-) -> Result<DeviceView, String> {
+) -> Result<String, String> {
     let lang = state.language();
     let (ip, port) = locate(&state, &device_id)
         .await
         .ok_or_else(|| tr(lang, "Device not found.", "Cihaz bulunamadı.").to_string())?;
     let client = Client::unpinned(ip, port).map_err(|e| localize_error(lang, &e.to_string()))?;
-    let response = client
-        .pair(&state.core.identity, &pin)
+    let mut pairing = Pairing::generate().map_err(|e| localize_error(lang, &format!("{e:#}")))?;
+    let code = client
+        .pair(&state.core.identity, &pin, &mut pairing)
         .await
         .map_err(|e| format!("{}: {}", tr(lang, "Pairing failed", "Eşleşme başarısız"), localize_error(lang, &format!("{e:#}"))))?;
-    let peer = response.to_peer();
+    // Aynı cihaz için yarım kalan eski deneme atılır; en fazla birkaç saniye yaşar.
+    state
+        .pending_pairings
+        .lock()
+        .unwrap()
+        .retain(|k, _| k != &device_id);
+    state.pending_pairings.lock().unwrap().insert(device_id, pairing);
+    Ok(code)
+}
+
+/// Kullanıcı doğrulama kodunu onayladıktan sonra eşleşmeyi tamamlar.
+#[tauri::command]
+async fn confirm_pair(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+) -> Result<DeviceView, String> {
+    let lang = state.language();
+    let pairing = state
+        .pending_pairings
+        .lock()
+        .unwrap()
+        .remove(&device_id)
+        .ok_or_else(|| localize_error(lang, "pairing was not started"))?;
+    let (ip, port) = locate(&state, &device_id)
+        .await
+        .ok_or_else(|| tr(lang, "Device not found.", "Cihaz bulunamadı.").to_string())?;
+    let client = Client::unpinned(ip, port).map_err(|e| localize_error(lang, &e.to_string()))?;
+    let peer = client
+        .confirm_pair(&state.core.identity, pairing)
+        .await
+        .map_err(|e| format!("{}: {}", tr(lang, "Pairing failed", "Eşleşme başarısız"), localize_error(lang, &format!("{e:#}"))))?;
     state.core.peers.add(peer.clone()).map_err(|e| e.to_string())?;
     Ok(device_view(&state, &peer))
 }
@@ -802,6 +1019,13 @@ async fn send_clipboard(
     text: String,
 ) -> Result<(), String> {
     let lang = state.language();
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(tr(lang, "Nothing to send", "Gönderilecek metin yok").to_string());
+    }
+    if text.chars().count() > MAX_SEND_CHARS {
+        return Err(tr(lang, "The text is too long", "Metin çok uzun").to_string());
+    }
     let peer = state
         .core
         .peers
@@ -812,9 +1036,20 @@ async fn send_clipboard(
         .ok_or_else(|| tr(lang, "Device not found", "Cihaz bulunamadı").to_string())?;
     Client::pinned(&peer, ip, port)
         .map_err(|e| localize_error(lang, &e.to_string()))?
-        .send_clipboard(&text)
+        .send_clipboard(text)
         .await
         .map_err(|e| localize_error(lang, &format!("{e:#}")))
+}
+
+/// Panodaki metni döndürür; arayüzdeki "Yapıştır" düğmesi içindir. Boş ya da okunamıyorsa None.
+#[tauri::command]
+fn read_clipboard(app: AppHandle) -> Option<String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let text = app.clipboard().read_text().ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text.chars().take(MAX_INPUT_CHARS).collect())
 }
 
 #[tauri::command]
@@ -854,11 +1089,50 @@ async fn open_download_dir_cmd(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Yalnızca indirme klasörü ve onun alt klasörleri açılabilir; arayüzden gelen başka bir yol
+/// (betik enjeksiyonuyla örneğin `C:\Windows`) reddedilir.
 #[tauri::command]
 async fn open_path(app: AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
+    let state = app.state::<AppState>();
+    let lang = state.language();
+    let refused = || {
+        tr(
+            lang,
+            "Only folders inside the download folder can be opened",
+            "Yalnızca indirme klasörünün içindeki klasörler açılabilir",
+        )
+        .to_string()
+    };
+    let download_dir = state.core.settings.get().download_dir;
+    let base = std::fs::canonicalize(&download_dir).map_err(|_| refused())?;
+    let target = std::fs::canonicalize(&path).map_err(|_| refused())?;
+    if !target.starts_with(&base) {
+        return Err(refused());
+    }
+    // `canonicalize` Windows'ta `\\?\` öneki ekler; kabuk bu biçimi her zaman açmaz.
+    let target = target.to_string_lossy();
+    let target = target.strip_prefix(r"\\?\").unwrap_or(&target).to_string();
     app.opener()
-        .open_path(path, None::<&str>)
+        .open_path(target, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// Web adresini varsayılan tarayıcıda açar. Yalnızca bildirim bandına sunulan biçimdeki
+/// `http(s)` adresleri kabul edilir; `file:` ya da `javascript:` gibi şemalar reddedilir.
+#[tauri::command]
+async fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if first_link(&url) != Some(url.as_str()) {
+        return Err(tr(
+            app.state::<AppState>().language(),
+            "This is not a web link",
+            "Bu bir web bağlantısı değil",
+        )
+        .to_string());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())
 }
 
@@ -901,10 +1175,12 @@ async fn band_result(
     }
 }
 
+/// Bandı gizlemek yerine kapatır: gizli kalan pencere WebView sürecini tepside çalıştırmaya
+/// devam ettirir. Kapatılan band bir sonraki bildirimde yeniden oluşturulur.
 #[tauri::command]
 async fn hide_band(app: AppHandle) {
     if let Some(w) = app.get_webview_window("band") {
-        let _ = w.hide();
+        let _ = w.close();
     }
 }
 
@@ -924,6 +1200,9 @@ struct FirewallProbe {
     allowed: bool,
     rules: u32,
     networks: String,
+    /// Bağlı ağlardan biri "Ortak ağ" (Public): uygulama bilinçli olarak orada dinlemez.
+    #[serde(default)]
+    public: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -931,6 +1210,7 @@ struct FirewallProbe {
 pub struct FirewallView {
     pub allowed: bool,
     pub detail: String,
+    pub public_network: bool,
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -945,15 +1225,18 @@ $rules = @(Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyC
 $profiles = @($rules | ForEach-Object { "$($_.Profile)" } | Select-Object -Unique);
 $missing = @($cats | Where-Object { $c = $_; -not ($profiles | Where-Object { $_ -match 'Any' -or $_ -match $c }) });
 $ok = ($on.Count -eq 0) -or ($rules.Count -gt 0 -and $missing.Count -eq 0);
-[pscustomobject]@{ allowed = [bool]$ok; rules = $rules.Count; networks = ($cats -join ', ') } | ConvertTo-Json -Compress
+$public = [bool](@($cats | Where-Object { $_ -match 'Public' }).Count -gt 0);
+[pscustomobject]@{ allowed = [bool]$ok; rules = $rules.Count; networks = ($cats -join ', '); public = $public } | ConvertTo-Json -Compress
 "#;
 
-/// Yönetici onayı (UAC) ile "Ekosistem" adında gelen bağlantı izni ekler.
+/// Yönetici onayı (UAC) ile "Ekosistem" adında gelen bağlantı izni ekler. Kural yalnızca
+/// Özel (Private) ve Etki Alanı (Domain) ağlarına açılır: kafe/havaalanı gibi Ortak (Public)
+/// ağlarda uygulama dışarıdan erişilemez.
 const FIREWALL_FIX: &str = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
 $exe = {exe};
 try {
-  Start-Process -FilePath 'netsh.exe' -ArgumentList @('advfirewall', 'firewall', 'add', 'rule', 'name=Ekosistem', 'dir=in', 'action=allow', ('program="' + $exe + '"'), 'enable=yes', 'profile=any') -Verb RunAs -Wait -WindowStyle Hidden -ErrorAction Stop
+  Start-Process -FilePath 'netsh.exe' -ArgumentList @('advfirewall', 'firewall', 'add', 'rule', 'name=Ekosistem', 'dir=in', 'action=allow', ('program="' + $exe + '"'), 'enable=yes', 'profile=private,domain') -Verb RunAs -Wait -WindowStyle Hidden -ErrorAction Stop
   exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 "#;
@@ -971,6 +1254,15 @@ fn run_powershell(script: &str) -> std::io::Result<std::process::Output> {
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
+}
+
+/// Sayfa açılışında bekletilen paylaşım dosyalarını verir ve `share-paths` olayının dinlendiğini
+/// işaretler. Olay dinleyicisi kaydedildikten sonra çağrılmalıdır; aradaki dosyalar iki yoldan da
+/// gelirse arayüz tekrarı atar.
+#[tauri::command]
+fn take_initial_paths(state: tauri::State<'_, AppState>) -> Vec<String> {
+    state.main_ready.store(true, Ordering::Relaxed);
+    std::mem::take(&mut *state.pending_paths.lock().unwrap())
 }
 
 /// PowerShell `-EncodedCommand` beklediği UTF-16LE + Base64 biçimi (tırnak sorunlarını ortadan kaldırır).
@@ -1021,6 +1313,7 @@ async fn firewall_status(state: tauri::State<'_, AppState>) -> Result<FirewallVi
             "{network}",
             if probe.networks.is_empty() { tr(lang, "unknown", "bilinmiyor") } else { &probe.networks },
         ),
+        public_network: probe.public,
     })
 }
 
@@ -1045,12 +1338,80 @@ async fn firewall_fix(state: tauri::State<'_, AppState>) -> Result<FirewallView,
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     #[test]
     fn encoded_command_is_utf16le_base64() {
         // Her karakter iki bayt (düşük anlamlı önce): "a" = 61 00.
         assert_eq!(super::encode_command("a"), "YQA=");
         assert_eq!(super::encode_command("ab"), "YQBiAA==");
         assert_eq!(super::encode_command("abc"), "YQBiAGMA");
+    }
+
+    #[test]
+    fn share_args_take_the_flag_and_existing_files_only() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_string_lossy().into_owned();
+        // Göreli yol `cwd`'ye göre çözülür: programın kendi adı geçerli bir dosyadır.
+        let dir = Path::new(&exe).parent().unwrap();
+        let name = Path::new(&exe).file_name().unwrap().to_string_lossy().into_owned();
+        let dir = dir.to_string_lossy().into_owned();
+
+        let (send, paths) = super::parse_share_args(["--send", exe.as_str()], Path::new(&dir));
+        assert!(send);
+        assert_eq!(paths, vec![exe.clone()]);
+
+        // "Gönder" kısayolu bayraksız, yalnızca yolları verir; bilinmeyen bağımsız değişkenler
+        // ve klasörler yoksayılır.
+        let (send, paths) = super::parse_share_args([exe.as_str(), name.as_str(), "--autostart", dir.as_str()], Path::new(&dir));
+        assert!(!send);
+        assert_eq!(paths, vec![exe.clone(), exe.clone()]);
+
+        let (send, paths) = super::parse_share_args(["--autostart"], Path::new(&dir));
+        assert!(!send);
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn finds_the_first_web_link_and_strips_sentence_punctuation() {
+        assert_eq!(super::first_link("https://example.com/a?b=1"), Some("https://example.com/a?b=1"));
+        assert_eq!(super::first_link("Read this: https://example.com/page."), Some("https://example.com/page"));
+        assert_eq!(super::first_link("Title\nhttps://example.com/x)"), Some("https://example.com/x"));
+        assert_eq!(super::first_link("(see <https://a.b/c>)"), Some("https://a.b/c"));
+        // Açılış parantezi varsa kapanış parantezi adresin parçasıdır (Vikipedi'de olduğu gibi).
+        assert_eq!(
+            super::first_link("https://en.wikipedia.org/wiki/A_(b)"),
+            Some("https://en.wikipedia.org/wiki/A_(b)")
+        );
+        assert_eq!(super::first_link("first http://a.b then https://c.d"), Some("http://a.b"));
+        assert_eq!(super::first_link("HTTPS://EXAMPLE.COM/Path"), Some("HTTPS://EXAMPLE.COM/Path"));
+    }
+
+    #[test]
+    fn ignores_everything_that_is_not_a_web_link() {
+        for text in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///C:/Windows",
+            "www.example.com",
+            "http://",
+            "https:///path",
+            "see ftp://a.b/x",
+        ] {
+            assert_eq!(super::first_link(text), None, "{text:?}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(2100));
+        assert_eq!(super::first_link(&long), None);
+    }
+
+    #[test]
+    fn clipboard_preview_is_one_short_line() {
+        assert_eq!(super::clipboard_preview("  hello\n\nworld  "), "hello world");
+        assert_eq!(super::clipboard_preview("").chars().count(), 0);
+        let long = super::clipboard_preview(&"a b ".repeat(200));
+        assert!(long.ends_with('…'));
+        assert!(long.chars().count() <= 121);
     }
 }
 
@@ -1114,8 +1475,14 @@ async fn install_update(app: AppHandle, state: tauri::State<'_, AppState>) -> Re
 
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main(app, "send");
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            // Çalışan örnek Gezgin'den açılmış olabilir: `args` programın kendi adıyla başlar.
+            let (send, paths) = parse_share_args(args.iter().skip(1), Path::new(&cwd));
+            if send || !paths.is_empty() {
+                share_paths(app, paths);
+            } else {
+                show_main(app, "send");
+            }
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -1133,6 +1500,7 @@ pub fn run() {
             list_devices,
             start_pair,
             complete_pair,
+            confirm_pair,
             unpair,
             rename_peer,
             add_static_address,
@@ -1144,8 +1512,11 @@ pub fn run() {
             choose_download_dir,
             open_download_dir_cmd,
             open_path,
+            open_url,
+            read_clipboard,
             set_announce,
             take_initial_tab,
+            take_initial_paths,
             band_ready,
             band_result,
             hide_band,
@@ -1164,13 +1535,29 @@ pub fn run() {
                 .unwrap_or_else(|| data_dir.clone())
                 .join("Ekosistem");
             let identity = Identity::load_or_create(&data_dir, &default_name())?;
+            let certificate_renewed = identity.regenerated;
             let peers = PeerStore::load(&data_dir)?;
             let settings = Settings::load(&data_dir, &default_downloads)?;
             let autostart = settings.get().autostart;
+            let language = settings.get().language();
             let bridge = Arc::new(UiBridge {
                 app: handle.clone(),
             });
             let core = Arc::new(Core::new(identity, peers, settings, bridge));
+            if certificate_renewed {
+                // Eski parmak izi geçersiz: bütün eşleşmeler karşı tarafta reddedilir.
+                show_band(
+                    &handle,
+                    json!({
+                        "mode": "error",
+                        "message": tr(
+                            language,
+                            "The device certificate was renewed; pair your devices again.",
+                            "Cihaz sertifikası yenilendi; cihazlarınızı yeniden eşleştirin."
+                        ),
+                    }),
+                );
+            }
 
             let (listener, port) = tauri::async_runtime::block_on(bind_listener(
                 ekosistem_core::protocol::DEFAULT_PORT,
@@ -1209,14 +1596,19 @@ pub fn run() {
                 announcing: AtomicBool::new(false),
                 devices: Mutex::new(HashMap::new()),
                 pending_accepts: Mutex::new(HashMap::new()),
+                pending_pairings: Mutex::new(HashMap::new()),
                 last_band: Mutex::new(None),
                 pending_tab: Mutex::new(None),
                 shutdown_tx: Mutex::new(Some(shutdown_tx)),
                 exiting: AtomicBool::new(false),
                 current_send: Mutex::new(None),
+                pending_paths: Mutex::new(Vec::new()),
+                main_ready: AtomicBool::new(false),
             });
             spawn_discovery_loop(handle.clone(), rx);
             build_tray(app)?;
+            #[cfg(windows)]
+            apply_explorer_menu(&handle);
 
             use tauri_plugin_autostart::ManagerExt;
             if autostart {
@@ -1225,8 +1617,14 @@ pub fn run() {
                 }
             }
 
+            // Gezgin'den "Ekosistem ile gönder" / "Gönder" ile açıldıysa dosyalar gönderme ekranına
+            // konur; oturum açılışında sessizce başlatıldıysa pencere açılmaz.
             let started_by_login = std::env::args().any(|a| a == "--autostart");
-            if !started_by_login {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let (send, paths) = parse_share_args(std::env::args_os().skip(1), &cwd);
+            if send || !paths.is_empty() {
+                share_paths(&handle, paths);
+            } else if !started_by_login {
                 show_main(&handle, "send");
             }
             Ok(())
@@ -1245,6 +1643,8 @@ pub fn run() {
                 if let tauri::WindowEvent::Destroyed = event {
                     let state = app.state::<AppState>();
                     state.discovery().set_announce(false);
+                    // Yeni pencere açılınca sayfa yeniden dinlemeye başlayana dek beklet.
+                    state.main_ready.store(false, Ordering::Relaxed);
                 }
             }
         }

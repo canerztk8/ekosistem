@@ -43,15 +43,25 @@ internal class DirSinkFactory(private val dir: File) : ReceiveServer.SinkFactory
 /** Olayları kuyruğa yazan kanca; testler kuyruktan bekler. */
 internal class Recorder : ReceiveServer.Hooks {
     val pins = LinkedBlockingQueue<Pair<String, String>>()
+    val verifies = LinkedBlockingQueue<Pair<String, String>>()
     val received = LinkedBlockingQueue<Pair<String, List<ReceiveServer.ReceivedFile>>>()
     val clipboards = LinkedBlockingQueue<String>()
     val failed = LinkedBlockingQueue<Pair<String, String>>()
+
+    /** Test, kullanıcının kodu onaylamadığı durumu simüle etmek için kapatabilir. */
+    @Volatile
+    var confirmCodes = true
 
     @Volatile
     var sawProgress = false
 
     override fun onPairRequest(peerName: String, pin: String) {
         pins.add(peerName to pin)
+    }
+
+    override fun onPairVerify(peerName: String, code: String): Boolean {
+        verifies.add(peerName to code)
+        return confirmCodes
     }
 
     override fun onReceived(peerName: String, files: List<ReceiveServer.ReceivedFile>) {

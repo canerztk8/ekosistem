@@ -116,6 +116,24 @@ fn hello_body(hello: &UdpHello) -> Vec<u8> {
     serde_json::to_vec(hello).unwrap_or_default()
 }
 
+/// Duyurulardaki cihaz adı en fazla bu kadar karakter; uzun değerler arayüze olduğu gibi girmesin.
+const MAX_NAME_CHARS: usize = 32;
+
+/// Duyurudaki platform alanı yalnız bilinen iki değerdir. Alan ağdaki herkes tarafından
+/// değiştirilebilir; arayüzde ham metin olarak kullanılmasın.
+fn known_platform(raw: &str) -> String {
+    match raw {
+        "android" => "android",
+        "windows" => "windows",
+        _ => "unknown",
+    }
+    .to_string()
+}
+
+fn bounded_name(raw: &str) -> String {
+    raw.chars().take(MAX_NAME_CHARS).collect()
+}
+
 /// UDP alıcısı ve göndericisi.
 ///
 /// Windows'ta tokio/mio ile engellenmesiz UDP okuması, "veri yok" sonucunda olay döngüsüyle
@@ -158,8 +176,8 @@ fn udp_reader(
         let found = tx
             .blocking_send(DiscoveryEvent::Found(Device {
                 id: parsed.id.clone(),
-                name: parsed.name.clone(),
-                platform: parsed.platform.clone(),
+                name: bounded_name(&parsed.name),
+                platform: known_platform(&parsed.platform),
                 addrs: vec![src.ip()],
                 port: parsed.port,
                 via_mdns: false,
@@ -241,10 +259,7 @@ impl Discovery {
                         if id == me_id_mdns {
                             continue;
                         }
-                        let platform = info
-                            .get_property_val_str("platform")
-                            .unwrap_or("?")
-                            .to_string();
+                        let platform = known_platform(info.get_property_val_str("platform").unwrap_or(""));
                         let addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
                         let instance_name = info
                             .get_fullname()
@@ -256,7 +271,7 @@ impl Discovery {
                         let _ = tx_mdns
                             .send(DiscoveryEvent::Found(Device {
                                 id: id.to_string(),
-                                name: name.to_string(),
+                                name: bounded_name(name),
                                 platform,
                                 addrs,
                                 port: info.get_port(),

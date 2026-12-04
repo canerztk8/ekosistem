@@ -30,6 +30,13 @@ class ReceiveServer private constructor(
     interface Hooks {
         /** Bir cihaz eşleşmek istiyor; `pin` ekranda gösterilir. */
         fun onPairRequest(peerName: String, pin: String) {}
+
+        /**
+         * Doğrulama kodu ekranda gösterilir; kullanıcı iki ekrandaki kodun aynı olduğunu
+         * onaylarsa true döner. Varsayılan red: arayüz sormazsa eşleşme yapılmaz.
+         */
+        fun onPairVerify(peerName: String, code: String): Boolean = false
+
         fun onPaired(peer: Peer) {}
         fun onReceived(peerName: String, files: List<ReceivedFile>) {}
         fun onClipboard(peerName: String, text: String) {}
@@ -44,6 +51,9 @@ class ReceiveServer private constructor(
     /** Alınan dosyanın nereye yazılacağını belirler (MediaStore, test için geçici dizin vb.). */
     interface SinkFactory {
         fun create(name: String, mime: String, size: Long): Sink
+
+        /** Dosyaların yazılacağı diskteki boş alan (bayt); bilinmiyorsa null ve denetim atlanır. */
+        fun freeBytes(): Long? = null
     }
 
     interface Sink : Closeable {
@@ -66,8 +76,21 @@ class ReceiveServer private constructor(
 
     private class PendingPair(val pin: String, val peerId: String, val peerName: String, val platform: String, val expiresAt: Long)
 
+    /** PIN doğru girildi, doğrulama kodu bekleniyor; taahhüte göre saklanır. */
+    private class PendingVerify(
+        val peerId: String,
+        val peerName: String,
+        val platform: String,
+        val initiatorFp: String,
+        val ephemeral: Pairing.Ephemeral,
+        val expiresAt: Long,
+    )
+
     private val pending = HashMap<String, PendingPair>()
+    private val verify = HashMap<String, PendingVerify>()
     private val transfers = ConcurrentHashMap<String, Transfer>()
+    /** IP başına eşleşme başlatma zamanları (ms); spam sınırı için. */
+    private val pairStarts = ConcurrentHashMap<String, MutableList<Long>>()
     private var failedPins = 0
     private var failedPinsSince = 0L
 
@@ -90,8 +113,9 @@ class ReceiveServer private constructor(
                 val paired = peerId != null && peers.get(peerId) != null
                 json(200, infoJson(paired))
             }
-            path == "/v1/pair/start" && m == Method.POST -> pairStart(readJson(session))
+            path == "/v1/pair/start" && m == Method.POST -> pairStart(session, readJson(session))
             path == "/v1/pair" && m == Method.POST -> pair(readJson(session))
+            path == "/v1/pair/verify" && m == Method.POST -> pairVerify(readJson(session))
             else -> {
                 val peer = authenticate(session) ?: throw ApiError(401, "unauthorized", "not a paired device")
                 authorized(session, path, peer)
@@ -122,12 +146,13 @@ class ReceiveServer private constructor(
 
     // ---- eşleşme ----
 
-    private fun pairStart(req: JSONObject): Response {
+    private fun pairStart(session: IHTTPSession, req: JSONObject): Response {
         val id = req.optString("id")
         val name = req.optString("name")
         val platform = req.optString("platform")
         validatePeerFields(id, name, platform)
         if (pairBlocked()) throw ApiError(429, "tooManyRequests", "")
+        if (!allowPairStart(session.remoteIpAddress ?: "")) throw ApiError(429, "tooManyRequests", "")
         val pin = synchronized(pending) {
             pending.entries.removeAll { it.value.expiresAt < now() }
             if (pending.size >= MAX_PENDING_PAIRS) throw ApiError(429, "tooManyRequests", "")
@@ -139,6 +164,23 @@ class ReceiveServer private constructor(
         return json(200, JSONObject().put("pinRequired", true))
     }
 
+    /** Bir IP, `PAIR_START_WINDOW_MS` içinde en fazla `MAX_PAIR_STARTS_PER_IP` kez eşleşme başlatabilir. */
+    private fun allowPairStart(ip: String): Boolean {
+        if (ip.isEmpty()) return true
+        val now = now()
+        val starts = pairStarts.computeIfAbsent(ip) { mutableListOf() }
+        synchronized(starts) {
+            starts.removeAll { it < now - PAIR_START_WINDOW_MS }
+            if (starts.size >= MAX_PAIR_STARTS_PER_IP) return false
+            starts.add(now)
+            return true
+        }
+    }
+
+    /**
+     * PIN doğru girildi: taahhüt (commit) zorunludur. Yanıtta sır yoktur; yalnızca bu tarafın anlık
+     * anahtarı ve nonce'ı döner. Eşleşme `/v1/pair/verify` ile kullanıcı onayından sonra tamamlanır.
+     */
     private fun pair(req: JSONObject): Response {
         val id = req.optString("id")
         val name = req.optString("name")
@@ -146,6 +188,13 @@ class ReceiveServer private constructor(
         validatePeerFields(id, name, platform)
         val pin = req.optString("pin").trim()
         if (pin.length != 6 || !pin.all { it in '0'..'9' }) throw ApiError(401, "unauthorized", "")
+        // Eski istemciler taahhüt göndermez; güvenli olmayan akışa düşülmez (aşağı-çekme saldırısı).
+        val commit = req.optString("commit").trim().lowercase()
+        if (Pairing.parseHex(commit, 32) == null) {
+            throw ApiError(400, "updateRequired", "update Ekosistem on this device to pair")
+        }
+        val initiatorFp = req.optString("certFp").trim().lowercase()
+        if (!Protocol.isFingerprint(initiatorFp)) throw ApiError(400, "badRequest", "invalid certFp")
         if (pairBlocked()) {
             synchronized(pending) { pending.clear() }
             throw ApiError(429, "tooManyRequests", "")
@@ -158,26 +207,67 @@ class ReceiveServer private constructor(
             registerFailedPin()
             throw ApiError(401, "unauthorized", "")
         }
-        val secret = Util.randomSecret()
+        val ephemeral = Pairing.Ephemeral()
+        synchronized(verify) {
+            verify.entries.removeAll { it.value.expiresAt < now() }
+            if (verify.size >= MAX_PENDING_PAIRS) throw ApiError(429, "tooManyRequests", "")
+            verify[commit] = PendingVerify(id, name, platform, initiatorFp, ephemeral, now() + VERIFY_TTL_MS)
+        }
+        return json(
+            200,
+            JSONObject()
+                .put("id", identity.id)
+                .put("name", identity.name)
+                .put("platform", Protocol.PLATFORM)
+                .put("certFp", identity.fingerprint)
+                .put("publicKey", Util.hex(ephemeral.publicKey))
+                .put("nonce", Util.hex(ephemeral.nonce)),
+        )
+    }
+
+    /**
+     * Başlatan, anlık genel anahtarını açıklar. İki taraf aynı kodu hesaplar; kullanıcı bu ekranda
+     * "kod aynı" derse eşleşme kaydedilir ve sır iki tarafta da aynı girdilerden türetilir.
+     */
+    private fun pairVerify(req: JSONObject): Response {
+        val commit = req.optString("commit").trim().lowercase()
+        val entry = synchronized(verify) {
+            verify.entries.removeAll { it.value.expiresAt < now() }
+            verify.remove(commit)
+        } ?: throw ApiError(401, "unauthorized", "")
+        if (entry.peerId != req.optString("id")) throw ApiError(401, "unauthorized", "")
+        val publicKey = Pairing.parseHex(req.optString("publicKey"), 65)
+        val nonce = Pairing.parseHex(req.optString("nonce"), 32)
+        val commitBytes = Pairing.parseHex(commit, 32)
+        if (publicKey == null || nonce == null || commitBytes == null) {
+            throw ApiError(400, "badRequest", "invalid key or nonce")
+        }
+        // Taahhüt, başlatanın genel anahtarını görmeden önce verilmiş olmalı.
+        if (!MessageDigest.isEqual(Pairing.commitOf(publicKey, nonce), commitBytes)) {
+            throw ApiError(400, "badRequest", "commitment mismatch")
+        }
+        val shared = try {
+            entry.ephemeral.agree(publicKey)
+        } catch (e: Exception) {
+            throw ApiError(400, "badRequest", "invalid public key")
+        }
+        val code = Pairing.code(shared, nonce, entry.ephemeral.nonce, entry.initiatorFp, identity.fingerprint)
+        val confirmed = hooks.onPairVerify(entry.peerName, code)
+        if (!confirmed) throw ApiError(409, "declined", "")
+        val secret = Pairing.secret(
+            shared, nonce, entry.ephemeral.nonce, entry.initiatorFp, identity.fingerprint, entry.peerId, identity.id,
+        )
         val peer = Peer(
-            id = id,
-            name = name,
-            platform = platform,
-            fingerprint = req.optString("certFp").trim().lowercase(),
+            id = entry.peerId,
+            name = entry.peerName,
+            platform = entry.platform,
+            fingerprint = entry.initiatorFp,
             secret = secret,
             pairedAt = now(),
         )
         peers.add(peer)
         hooks.onPaired(peer)
-        return json(
-            200,
-            JSONObject()
-                .put("secret", secret)
-                .put("id", identity.id)
-                .put("name", identity.name)
-                .put("platform", Protocol.PLATFORM)
-                .put("certFp", identity.fingerprint),
-        )
+        return json(200, JSONObject().put("ok", true))
     }
 
     private fun pairBlocked(): Boolean = synchronized(pending) {
@@ -213,9 +303,14 @@ class ReceiveServer private constructor(
         }
         val files = (0 until arr.length()).map { i ->
             val f = FileInfo.fromJson(arr.optJSONObject(i) ?: throw ApiError(400, "badRequest", "invalid file info"))
-            if (!FILE_ID.matches(f.id) || f.name.isBlank()) throw ApiError(400, "badRequest", "invalid file info")
-            f.copy(name = Util.sanitizeFileName(f.name))
+            val name = Util.sanitizeFileName(f.name)
+            if (!Protocol.isFileDescValid(f.id, name, f.mime)) throw ApiError(400, "badRequest", "invalid file info")
+            f.copy(name = name)
         }
+        // Disk doluysa aktarıma başlanmaz: yarım kalan dosya ve boşuna harcanan trafik engellenir.
+        val required = files.sumOf { it.size } + MIN_FREE_BYTES
+        val free = sinks.freeBytes()
+        if (free != null && free < required) throw ApiError(507, "insufficientStorage", "")
         purgeStale()
         val id = UUID.randomUUID().toString().replace("-", "")
         transfers[id] = Transfer(peer, files, now())
@@ -230,6 +325,10 @@ class ReceiveServer private constructor(
             // Boyutu bilinmeyen gövde keep-alive bağlantıda güvenle okunamaz.
             throw ApiError(411, "lengthRequired", "content-length required")
         }
+        // Bildirilenden büyük gövde reddedilir: eşleşmiş cihaz bile diski dolduramaz.
+        if (declared >= 0 && declared != desc.size) {
+            throw ApiError(400, "badRequest", "content-length does not match the announced size")
+        }
         // Aynı dosya yeniden gönderiliyorsa (özet uyuşmazlığı) önceki kopyayı kaldır.
         t.sinks.remove(fid)?.let { prev ->
             t.received.remove(fid)
@@ -241,7 +340,12 @@ class ReceiveServer private constructor(
             throw ApiError(500, "internal", "could not create the file: ${e.message}")
         }
         try {
-            val sha = copy(session.inputStream, declared, sink) { done -> hooks.onProgress(peer.name, desc.name, done, desc.size) }
+            val sha = copy(session.inputStream, if (declared >= 0) declared else desc.size, sink) { done -> hooks.onProgress(peer.name, desc.name, done, desc.size) }
+            // Aktarım dosya gelirken iptal edilmiş ya da zaman aşımına uğramışsa dosya saklanmaz.
+            if (transfers[tid] !== t) {
+                sink.delete()
+                throw ApiError(404, "notFound", "no such transfer")
+            }
             sink.commit()
             t.received[fid] = ReceivedFile(desc.name, sink.location(), sink.written, desc.mime)
             t.sinks[fid] = sink
@@ -287,7 +391,8 @@ class ReceiveServer private constructor(
     private fun done(peer: Peer, tid: String): Response {
         val t = transfers.remove(tid) ?: throw ApiError(404, "notFound", "no such transfer")
         val files = t.files.mapNotNull { f -> t.received[f.id] }
-        hooks.onReceived(peer.name, files)
+        // Ağ hatasında gönderen "done" ile kapanır; hiçbir dosya tamamlanmadıysa bildirim gösterilmez.
+        if (files.isNotEmpty()) hooks.onReceived(peer.name, files)
         return json(200, JSONObject().put("ok", true))
     }
 
@@ -353,12 +458,19 @@ class ReceiveServer private constructor(
 
     companion object {
         const val PIN_TTL_MS = 120_000L
+        /** Doğrulama kodunun girilmesi için verilen süre. */
+        const val VERIFY_TTL_MS = 120_000L
         const val STALE_TRANSFER_MS = 3_600_000L
         const val MAX_PENDING_PAIRS = 3
-        const val MAX_FAILED_PINS = 20
-        const val MAX_BODY_BYTES = 1 shl 20
+        /** Ardışık hatalı PIN sayısı; aşılırsa 10 dakika eşleşme kapatılır. */
+        const val MAX_FAILED_PINS = 5
+        /** Bir IP 10 dakikada en fazla bu kadar eşleşme başlatabilir. */
+        const val MAX_PAIR_STARTS_PER_IP = 3
+        const val PAIR_START_WINDOW_MS = 600_000L
+        /** Aktarım başlangıcında diskte en az bu kadar boş alan kalmalıdır. */
+        const val MIN_FREE_BYTES = 200L * 1024 * 1024
+        const val MAX_BODY_BYTES = Protocol.MAX_JSON_BODY_BYTES
         private const val PROGRESS_STEP = 512L * 1024
-        private val FILE_ID = Regex("^[A-Za-z0-9_-]{1,128}$")
         private val TRANSFER_FILES = Regex("^/v1/transfer/([A-Za-z0-9_-]{1,64})/files/([A-Za-z0-9_-]{1,128})$")
         private val TRANSFER_DONE = Regex("^/v1/transfer/([A-Za-z0-9_-]{1,64})/done$")
         private val TRANSFER_CANCEL = Regex("^/v1/transfer/([A-Za-z0-9_-]{1,64})/cancel$")

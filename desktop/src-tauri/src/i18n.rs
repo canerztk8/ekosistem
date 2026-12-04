@@ -23,10 +23,24 @@ pub fn localize_error(lang: &str, message: &str) -> String {
         ("name must be 1-32 characters", "Ad 1-32 karakter olmalı"),
         ("name must be at most 32 characters", "Ad en fazla 32 karakter olmalı"),
         ("device is not paired", "Cihaz eşleşmemiş"),
+        ("the other device runs an older Ekosistem; update it to pair", "Karşı cihazda Ekosistem'in eski sürümü çalışıyor; eşleşmek için güncelleyin"),
+        ("pairing was not started", "Eşleşme başlatılmadı"),
+        ("the other device did not present a valid certificate fingerprint", "Karşı cihaz geçerli bir sertifika parmak izi sunmadı"),
+        ("the other device's pairing key is invalid", "Karşı cihazın eşleşme anahtarı geçersiz"),
+        ("the other device declined the pairing", "Karşı cihaz doğrulama kodunu onaylamadı"),
     ] {
         if m == en {
             return tr_text.to_string();
         }
+    }
+    if let Some(rest) = m.strip_prefix("not enough free space on the other device") {
+        return format!("Karşı cihazda yeterli boş alan yok{rest}");
+    }
+    if let Some((name, text)) = m
+        .strip_prefix('\'')
+        .and_then(|r| r.split_once("' could not be sent: "))
+    {
+        return format!("'{name}' gönderilemedi: {text}");
     }
     // Bağlantı hataları: ayrıntı (reqwest metni) kullanıcı için anlamsız olduğundan atılır.
     if m.starts_with("could not connect to the device") {

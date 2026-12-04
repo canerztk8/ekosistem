@@ -43,6 +43,12 @@ class InteropTest {
                 assertEquals("Rust-Bilgisayar", peerName)
                 pinFile.writeText(pin)
             }
+
+            // Birlikte çalışabilirlik testi: doğrulama kodu otomatik onaylanır.
+            override fun onPairVerify(peerName: String, code: String): Boolean {
+                File(inbox.parentFile, "verify-code.txt").writeText(code)
+                return true
+            }
         }
         val phone = Identity.loadOrCreate(File(work, "kotlin-phone"), "Kotlin-Telefon")
         val peers = PeerStore.load(File(work, "kotlin-phone"))
@@ -83,10 +89,11 @@ class InteropTest {
         try {
             val port = waitFile(File(rustDir, "port.txt"), 15_000).trim().toInt()
             val me = Identity.loadOrCreate(File(work, "kotlin-phone-2"), "Kotlin-Telefon")
-            val unpinned = Sender(Https.newClient(null), loopback, port, null)
+            val unpinned = Sender(Https.newPairingClient(), loopback, port, null)
             unpinned.pairStart(me)
             val pin = waitFile(File(rustDir, "pin.txt"), 10_000)
-            val paired = unpinned.pair(me, pin)
+            unpinned.pair(me, pin)
+            val paired = unpinned.confirmPair(me)
             val payload = ByteArray(1_500_007) { ((it * 13) and 0xff).toByte() }
             val sender = Sender(Https.newClient(paired.remoteCertFp), loopback, port, paired.peer.secret)
             val summary = sender.send(

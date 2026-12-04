@@ -1,6 +1,6 @@
 [package]
 name = "ekosistem-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Ekosistem: Android ve Windows arasında doğrudan dosya aktarımı"
 default-run = "ekosistem-app"
@@ -30,3 +30,7 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+# Dosya Gezgini sağ tık menüsü (HKCU\Software\Classes); zaten auto-launch bağımlılığı olarak derleniyor.
+winreg = "0.56"

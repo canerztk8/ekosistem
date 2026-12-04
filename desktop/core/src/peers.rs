@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -59,10 +58,10 @@ pub struct PeerStore {
 impl PeerStore {
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join("peers.json");
-        let peers = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<PeerFile>(&text)?.peers,
-            Err(_) => Vec::new(),
-        };
+        // Bozuk dosya kenara alınır ve boş listeyle devam edilir; uygulama açılmaz hâle gelmez.
+        let peers = crate::util::read_json_or_quarantine::<PeerFile>(&path)
+            .map(|f| f.peers)
+            .unwrap_or_default();
         Ok(Self {
             path,
             peers: RwLock::new(peers),
@@ -87,7 +86,7 @@ impl PeerStore {
             .read()
             .unwrap()
             .iter()
-            .find(|p| p.secret == secret)
+            .find(|p| crate::util::secret_equals(&p.secret, secret))
             .cloned()
     }
 
@@ -123,7 +122,6 @@ impl PeerStore {
         let file = PeerFile {
             peers: peers.to_vec(),
         };
-        fs::write(&self.path, serde_json::to_string_pretty(&file)?)?;
-        Ok(())
+        crate::util::write_atomic(&self.path, &serde_json::to_vec_pretty(&file)?).map_err(Into::into)
     }
 }

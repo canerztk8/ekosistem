@@ -227,26 +227,35 @@ güvenlik taramasından da daha kolay geçer.
 
 ### 9.3 "Arka planda al" seçeneği (isteğe bağlı, varsayılan kapalı)
 
-Kullanıcı açarsa uygulama her zaman dinler. Bunun bedeli:
+Kullanıcı ⋮ menüsünden açarsa uygulama her zaman dinler (`ListenService`). Bunun bedeli:
 
-- Kalıcı bir bildirim görünür ("Ekosistem dinliyor").
-- Android 14 ve üzerinde ön plan servisi türü `connectedDevice` olarak bildirilir ve
-  `CHANGE_WIFI_MULTICAST_STATE` izni istenir. Bu kurallar uygulama aşamasında cihazda doğrulanacak.
-- Xiaomi bu servisi varsayılan olarak **öldürür**. Çalışması için aşağıdaki üç ayar şarttır.
+- Kalıcı bir bildirim görünür ("Dinleniyor: bilgisayar bu telefona dosya gönderebilir").
+- Ön plan servisinin türü `connectedDevice`'dır (yerel ağdaki cihazla bağlantı); `dataSync`
+  Android 15'te 6 saatle sınırlı olduğu için sürekli dinlemeye uymaz.
+- Boştayken zamanlayıcı çalışmaz, uyanıklık kilitleri tutulmaz. Olan yalnızca şunlardır: dinleyen
+  bir soket, telefonun mDNS kaydı ve çoklu yayın kilidi. mDNS kaydını sistemin yanıtlayıcısı
+  yürütür; ekran açıkkenki 2 saniyelik UDP duyurusu arka planda yapılmaz. Bu yüzden bilgisayar
+  telefonu mDNS ile bulur; mDNS'in çalışmadığı bir ağda telefonun IP'si bilgisayara elle eklenir.
+- Dosya gelirken Wi-Fi ve CPU uyanıklık kilitleri yalnızca aktarım boyunca tutulur.
+- Telefon açılınca ve uygulama güncellenince dinleme yeniden başlar (`BootReceiver`).
+- Xiaomi bu servisi varsayılan olarak **öldürür**. Çalışması için aşağıdaki ayarlar şarttır.
 
-### 9.4 Xiaomi için kurulum sihirbazı
+### 9.4 Kurulum rehberi
 
-Uygulama ilk açıldığında Xiaomi cihaz algılanırsa üç adımı tek tek gösteren bir sihirbaz çıkar.
-Her adım, ilgili ayar ekranını doğrudan açan bir düğme içerir; ekran açılamazsa uygulamanın
-ayarlar sayfasına düşülür.
+Ayar açılırken Xiaomi cihazda üç adımı, her cihazda Android pil muafiyetini gösteren bir pencere
+çıkar. Ayarı açmayan kullanıcıya gösterilmez. Otomatik başlatma ve pil tasarrufu adımlarında düğme
+ilgili ayar ekranını doğrudan açar; ekran açılamazsa uygulamanın ayarlar sayfasına düşülür.
 
 | Adım | Ayar | Neden |
 |---|---|---|
 | 1 | **Otomatik başlatma: Açık** (Güvenlik uygulaması → İzinler → Otomatik başlatma) | Telefon yeniden başladıktan sonra servis kalksın |
 | 2 | **Pil tasarrufu: Kısıtlama yok** (Uygulama bilgileri → Pil tasarrufu) | Arka planda öldürülmesin |
 | 3 | **Son uygulamalar listesinde kilitle** | Listeden kaydırılıp kapatınca servis ölmesin |
+| 4 | **Pil kısıtlaması olmadan çalışmaya izin ver** (Android pil optimizasyonundan muafiyet) | Telefon boştayken (Doze) ağ erişimi kesilmesin |
 
-Bu ekranların yolu HyperOS sürümüne göre değişebilir; her biri `try/catch` ile sarılır.
+Üçüncü adım elle yapılır; açılacak bir ayar ekranı yoktur. Dördüncü adım tek dokunuşla Android'in
+sistem penceresini açar. Xiaomi ekranlarının yolu HyperOS sürümüne göre değişebilir; her biri
+`try/catch` ile sarılır.
 
 ### 9.5 Boşta tüketim
 
@@ -254,7 +263,7 @@ Bu ekranların yolu HyperOS sürümüne göre değişebilir; her biri `try/catch
 |---|---|
 | Uygulama kapalı | **Sıfır** — hiçbir şey çalışmaz |
 | Uygulama açık, boşta | Çok düşük; yalnızca seçici ekrandayken tarama yapılır |
-| "Arka planda al" açık | Düşük; boşta dinleyen bir soket. Hedef: **saatte %1'den az pil** (ölçülecek) |
+| "Arka planda al" açık | Düşük; dinleyen bir soket, mDNS kaydı ve çoklu yayın kilidi; zamanlayıcı ve uyanıklık kilidi yok. Hedef: **saatte %1'den az pil** (ölçülecek) |
 | Aktarım sırasında | Orta; yalnızca aktarım boyunca Wi-Fi ve CPU uyanıklık kilitleri tutulur |
 
 ---
@@ -513,6 +522,18 @@ gerçekleşen durumu kaydeder.
   eder ya da bağlantı koparsa ilerleme çubuğu takılı kalmaz.
 - **Telefonda alınanlar listesi:** her dosyanın yanında alınma saati ve kaydedildiği klasör
   görünür; Aç / Paylaş (sistem paylaşım menüsü) / Sil (onaylı) düğmeleri vardır.
+- **Gezgin'den gönderme (10.3):** dosyaların sağ tık menüsüne "Ekosistem ile gönder" fiili ve
+  "Gönder" menüsüne "Ekosistem" kısayolu, uygulama tarafından her açılışta geçerli kullanıcı için
+  kaydedilir (`HKCU\Software\Classes\*\shell\Ekosistem` ve `%APPDATA%\Microsoft\Windows\SendTo`;
+  yönetici izni gerekmez, `src-tauri/src/explorer.rs`). Gezgin fiili seçili her dosya için bir kez
+  çalıştırır (`--send "<dosya>"`), "Gönder" kısayolunda tüm dosyaları tek komut satırına ekler; tek
+  örnek eklentisi bunları çalışan uygulamaya iletir ve pencere dosyalar seçili olarak açılır. Ayarlardan
+  kapatılabilir; kaldırıcı da siler (`src-tauri/nsis/hooks.nsh`). Windows 11'in yeni sağ tık menüsü ve
+  Windows'un "Paylaş" penceresi yalnızca paketli (MSIX) uygulamaları gösterir; NSIS ile kurulduğu
+  için girdi "Daha fazla seçenek göster" (Shift+F10) altındadır. Tepsi menüsüne 10.1'deki
+  "Dosya gönder…" (dosya seçici) eklendi.
+- **Telefonda metin seçme menüsü:** `ACTION_PROCESS_TEXT` ile herhangi bir uygulamada seçilen metin
+  "Ekosistem" seçeneğiyle bilgisayarın panosuna gönderilir (paylaş menüsündeki metinle aynı yol).
 
 **Doğrulama (bu bilgisayarda ölçülenler)**
 
@@ -537,3 +558,15 @@ gerçekleşen durumu kaydeder.
 - Android sürüm (release) imzası ve R8 ile küçültme; şu an debug APK var.
 - Planın 4. ve 5. aşamalarındaki incelikler ("Arka planda al" modu, hotspot yedeği,
   uyandırma, direct share, otomatik güncelleme) bilinçli olarak dışarıda bırakıldı.
+
+---
+
+## 19. Kamera ve belge tarayıcı
+
+Bu planda olmayan iki özellik sonradan istendi: **kamera** (çek → onayla → bilgisayara gönder) ve
+**belge tarayıcı** (tara → düzenle → uygulama içindeki kitaplığa kaydet → bilgisayara gönder).
+Ayrıntılı plan, kararlar ve doğrulama tablosu: [`docs/CAMERA_SCAN_PLAN.md`](docs/CAMERA_SCAN_PLAN.md).
+
+**Durum:** uygulandı. Bilgisayarda doğrulananlar: hata ayıklama APK'ı derleniyor, 53 birim testin
+51'i geçiyor. Telefonda denenmesi gerekenler (kamera izni, önizleme, çekim, canlı kenar çizimi,
+Türkçe metin tanıma, bilgisayara indirme) plan belgesinin 8. bölümünün sonunda listelendi.

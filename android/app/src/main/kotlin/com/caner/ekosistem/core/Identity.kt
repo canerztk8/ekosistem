@@ -28,7 +28,17 @@ import javax.net.ssl.SSLContext
  * Sertifikanın SHA-256 özeti (parmak izi) eşleşme sırasında karşı tarafa verilir ve
  * sonraki her bağlantıda doğrulanır; bu yüzden sertifika hiçbir zaman değişmemelidir.
  */
-class Identity(val id: String, val name: String, val cert: X509Certificate, val key: PrivateKey) {
+class Identity(
+    val id: String,
+    val name: String,
+    val cert: X509Certificate,
+    val key: PrivateKey,
+    /**
+     * Sertifika dosyası vardı ama okunamadı ve yenisi üretildi. Eski parmak izi geçersiz olduğu için
+     * bütün eşleşmeler karşı tarafta "sertifika değişti" diye reddedilir; kullanıcıya bildirilmelidir.
+     */
+    val regenerated: Boolean = false,
+) {
     val fingerprint: String by lazy { Util.sha256Hex(cert.encoded) }
 
     /** Sunucu (alıcı) tarafı için TLS bağlamı. */
@@ -57,12 +67,18 @@ class Identity(val id: String, val name: String, val cert: X509Certificate, val 
                 UUID.randomUUID().toString().also { idFile.writeText(it) }
             }
             val ksFile = File(dir, KS_FILE)
+            var regenerated = false
             var pair = if (ksFile.exists()) load(ksFile) else null
             if (pair == null) {
+                if (ksFile.exists()) {
+                    // Bozuk dosyanın üzerine yazılmaz; yenisi üretilir ve durum arayüze bildirilir.
+                    runCatching { ksFile.renameTo(File(dir, "$KS_FILE.corrupt-${System.currentTimeMillis()}")) }
+                    regenerated = true
+                }
                 pair = generate(id)
                 save(ksFile, pair)
             }
-            return Identity(id, name, pair.first, pair.second)
+            return Identity(id, name, pair.first, pair.second, regenerated)
         }
 
         private fun generate(id: String): Pair<X509Certificate, PrivateKey> {

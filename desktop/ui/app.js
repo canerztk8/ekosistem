@@ -7,6 +7,7 @@ let tauri = null;
 let devices = [];
 let selected = [];
 let sending = false;
+let sendingText = false;
 let refreshTimer = null;
 let lang = 'en';
 
@@ -16,8 +17,13 @@ const STRINGS = {
     fwTitle: 'The phone may not be able to see this computer.',
     fwText: 'Windows Firewall has not been given permission for this app.',
     fwFix: 'Allow', fwAllowed: 'Firewall permission added', fwWaiting: 'Waiting for approval…',
+    fwPublic: 'This network is marked "Public" in Windows. Ekosistem accepts connections on Private networks only: Settings > Network & internet > Wi-Fi > this network > Network profile type > Private.',
     dropHint: 'Drag files here', or: 'or', pickFiles: 'Choose files', clear: 'Clear',
     sendTo: 'Send to',
+    sendTextTitle: 'Or send text or a link', sendTextPlaceholder: 'Type or paste text or a link',
+    sendTextHint: 'Click "Send text" next to a device below. The text is copied to the clipboard there; a link can be opened with one click.',
+    paste: 'Paste', clipboardEmpty: 'The clipboard is empty', sendText: 'Send text',
+    textSent: 'Text sent to {name} ✓', textSendFailed: 'Could not send the text',
     sendHint: 'The Ekosistem app must be open on the other device and both devices must be on the same Wi-Fi.',
     devicesHint: 'If a device is missing, open the app on it; it appears in the list within a few seconds.',
     addByIpTitle: 'Add a device by IP address',
@@ -25,12 +31,15 @@ const STRINGS = {
     add: 'Add', thisDeviceName: "This device's name", language: 'Language',
     downloadFolder: 'Folder for received files', chooseFolder: 'Choose folder',
     autostart: 'Start at login', askBeforeAccept: 'Ask before every transfer',
+    explorerMenu: 'Add "Send with Ekosistem" to the right-click menu',
+    explorerHint: 'Right-click a file in File Explorer and choose Ekosistem (in Windows 11, under "Show more options"). The "Send to" menu lists Ekosistem as well.',
     save: 'Save', saved: 'Saved', dataFolder: 'Data folder', version: 'Version',
     thisComputer: 'this computer', device: 'Device', paired: 'Paired', new: 'New',
     online: 'online', offline: 'offline', send: 'Send', unpair: 'Unpair', rename: 'Rename', pair: 'Pair',
     noDevices: 'No devices found yet. Open the app on the other device.',
     filesSelected: '{n} files selected', fileSelected: '1 file selected',
     pairCodeTitle: 'Pairing code', pairCodeText: 'Enter the six-digit code shown on {name}.',
+    pairVerifyText: 'Does this code match the one shown on {name}?\n\nCode: {code}\n\nContinue only if both codes are identical.',
     pairCodeInvalid: 'Enter the six-digit code.', pairedWith: 'Paired with {name}',
     pairFailed: 'Pairing failed', unpairConfirm: 'Remove the pairing with {name}?',
     unpaired: 'Pairing removed', devicesListFailed: 'Could not list devices',
@@ -54,8 +63,13 @@ const STRINGS = {
     fwTitle: 'Telefon bu bilgisayarı göremeyebilir.',
     fwText: "Windows Güvenlik Duvarı'ndan bu uygulamaya izin verilmedi.",
     fwFix: 'İzin ver', fwAllowed: 'Güvenlik duvarı izni eklendi', fwWaiting: 'Onay bekleniyor…',
+    fwPublic: 'Bu ağ Windows\'ta "Ortak ağ" olarak işaretli. Ekosistem yalnızca Özel (Private) ağlarda bağlantı kabul eder: Ayarlar > Ağ ve internet > Wi-Fi > bu ağ > Ağ profili türü > Özel.',
     dropHint: 'Dosyaları buraya sürükleyin', or: 'ya da', pickFiles: 'Dosya seç', clear: 'Temizle',
     sendTo: 'Gönderilecek cihaz',
+    sendTextTitle: 'Metin ya da bağlantı gönder', sendTextPlaceholder: 'Bir metin ya da bağlantı yazın',
+    sendTextHint: 'Aşağıdaki cihazın yanındaki "Metin gönder" düğmesine basın. Metin karşı cihazda panoya kopyalanır; bağlantı tek tıkla açılır.',
+    paste: 'Yapıştır', clipboardEmpty: 'Pano boş', sendText: 'Metin gönder',
+    textSent: '{name} cihazına metin gönderildi ✓', textSendFailed: 'Metin gönderilemedi',
     sendHint: "Karşı cihazda Ekosistem uygulamasının açık ve iki cihazın aynı Wi-Fi'te olması gerekir.",
     devicesHint: 'Bir cihaz görünmüyorsa karşı cihazda uygulamayı açın; cihaz birkaç saniye içinde listelenir.',
     addByIpTitle: 'IP adresiyle cihaz ekle',
@@ -63,6 +77,8 @@ const STRINGS = {
     add: 'Ekle', thisDeviceName: 'Bu cihazın adı', language: 'Dil',
     downloadFolder: 'İndirilen dosyaların klasörü', chooseFolder: 'Klasör seç',
     autostart: 'Oturum açılışında başlat', askBeforeAccept: 'Her aktarım öncesi onay iste',
+    explorerMenu: '"Ekosistem ile gönder" seçeneğini sağ tık menüsüne ekle',
+    explorerHint: 'Dosya Gezgini\'nde bir dosyaya sağ tıklayıp Ekosistem\'i seçin (Windows 11\'de "Daha fazla seçenek göster" altında). "Gönder" menüsünde de Ekosistem vardır.',
     save: 'Kaydet', saved: 'Kaydedildi', dataFolder: 'Veri klasörü', version: 'Sürüm',
     thisComputer: 'bu bilgisayar', device: 'Cihaz', paired: 'Eşleşmiş', new: 'Yeni',
     online: 'çevrimiçi', offline: 'çevrimdışı', send: 'Gönder', unpair: 'Eşleşmeyi kaldır',
@@ -70,6 +86,7 @@ const STRINGS = {
     noDevices: 'Henüz cihaz bulunamadı. Karşı cihazda uygulamayı açın.',
     filesSelected: '{n} dosya seçildi', fileSelected: '1 dosya seçildi',
     pairCodeTitle: 'Eşleşme kodu', pairCodeText: '{name} ekranında görünen altı basamaklı kodu girin.',
+    pairVerifyText: 'Bu kod {name} ekranında görünenle aynı mı?\n\nKod: {code}\n\nYalnızca iki kod da aynıysa devam edin.',
     pairCodeInvalid: 'Altı basamaklı kodu girin.', pairedWith: '{name} ile eşleşildi',
     pairFailed: 'Eşleşme başarısız', unpairConfirm: '{name} ile eşleşme kaldırılsın mı?',
     unpaired: 'Eşleşme kaldırıldı', devicesListFailed: 'Cihazlar listelenemedi',
@@ -196,6 +213,7 @@ function applyLanguage() {
   $('modal-ok').textContent = t('ok');
   $('modal-cancel').textContent = t('cancel');
   $('s-lang').value = lang;
+  $('text-input').placeholder = t('sendTextPlaceholder');
   renderDevices();
   renderSelected();
   renderProgress();
@@ -229,16 +247,23 @@ function deviceCard(d, mode) {
   info.className = 'info';
   const renamed = d.reportedName && d.reportedName !== d.name;
   info.innerHTML = `<div class="name">${escapeHtml(d.name)}<span class="badge${d.paired ? ' ok' : ''}">${d.paired ? t('paired') : t('new')}</span></div>
-    <div class="meta">${platformLabel(d.platform)} · ${d.online ? t('online') : t('offline')}${d.addr ? ' · ' + escapeHtml(d.addr) : ''}${renamed ? ` · ${escapeHtml(d.reportedName)}` : ''}</div>`;
+    <div class="meta">${escapeHtml(platformLabel(d.platform))} · ${d.online ? t('online') : t('offline')}${d.addr ? ' · ' + escapeHtml(d.addr) : ''}${renamed ? ` · ${escapeHtml(d.reportedName)}` : ''}</div>`;
   el.appendChild(info);
 
   if (mode === 'send') {
     const btn = document.createElement('button');
     btn.className = 'primary';
     btn.textContent = t('send');
-    btn.disabled = !d.paired || !d.online || selected.length === 0 || sending;
+    btn.disabled = !d.paired || !d.online || selected.length === 0 || sending || sendingText;
     btn.addEventListener('click', () => send(d));
     el.appendChild(btn);
+    // Dosya seçmeden de yazılan metin ya da bağlantı tek tıkla gider.
+    const txt = document.createElement('button');
+    txt.className = 'ghost';
+    txt.textContent = t('sendText');
+    txt.disabled = !d.paired || !d.online || !hasText() || sending || sendingText;
+    txt.addEventListener('click', () => sendText(d));
+    el.appendChild(txt);
   } else {
     if (d.paired) {
       const btn = document.createElement('button');
@@ -348,6 +373,12 @@ function askInput({ title, text, kind, value = '', placeholder = '', errorText =
 }
 
 // ---------- Pairing ----------
+/** Six digits as two groups (`123 456`) so that they can be compared with the other screen. */
+function formatCode(code) {
+  const c = String(code).replace(/\D/g, '');
+  return c.length === 6 ? `${c.slice(0, 3)} ${c.slice(3)}` : c;
+}
+
 async function pair(d) {
   try {
     await invoke('start_pair', { deviceId: d.id });
@@ -358,7 +389,10 @@ async function pair(d) {
       errorText: t('pairCodeInvalid'),
     });
     if (!pin) return;
-    await invoke('complete_pair', { deviceId: d.id, pin });
+    // İki ekranda da aynı olması gereken doğrulama kodu: kullanıcı onaylamadan eşleşme tamamlanmaz.
+    const code = await invoke('complete_pair', { deviceId: d.id, pin });
+    if (!confirm(t('pairVerifyText', { name: d.name, code: formatCode(code) }))) return;
+    await invoke('confirm_pair', { deviceId: d.id });
     toast(t('pairedWith', { name: d.name }));
   } catch (e) {
     toast(`${t('pairFailed')}: ${e}`, true);
@@ -541,6 +575,50 @@ function onSendDone(e) {
   renderDevices();
 }
 
+// ---------- Text and links ----------
+function hasText() {
+  return $('text-input').value.trim().length > 0;
+}
+
+/** Metni karşı cihazın panosuna gönderir; dosya gönderiminden bağımsızdır ve hızla biter. */
+async function sendText(d) {
+  const box = $('text-input');
+  const text = box.value.trim();
+  if (!text || sending || sendingText) return;
+  sendingText = true;
+  renderDevices();
+  try {
+    await invoke('send_clipboard', { deviceId: d.id, text });
+    box.value = '';
+    toast(t('textSent', { name: d.name }));
+  } catch (e) {
+    toast(`${t('textSendFailed')}: ${e}`, true);
+  }
+  sendingText = false;
+  renderDevices();
+}
+
+/** Panodaki metni kutuya ekler; uzun metinler kutunun sınırında kesilir. */
+async function pasteIntoText() {
+  const box = $('text-input');
+  let text;
+  try {
+    text = await invoke('read_clipboard');
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  }
+  if (!text) {
+    toast(t('clipboardEmpty'));
+    return;
+  }
+  const limit = Number(box.maxLength) || 20000;
+  const joined = box.value.trim() ? `${box.value}\n${text}` : text;
+  box.value = joined.slice(0, limit);
+  box.focus();
+  renderDevices();
+}
+
 // ---------- Settings ----------
 async function loadSettings() {
   const s = await invoke('get_settings');
@@ -550,6 +628,7 @@ async function loadSettings() {
   $('s-dir').value = s.downloadDir;
   $('s-autostart').checked = s.autostart;
   $('s-ask').checked = s.askBeforeAccept;
+  $('s-explorer').checked = s.explorerMenu;
   $('s-datadir').textContent = s.dataDir;
   $('s-version').textContent = s.version;
   $('me').textContent = `${s.deviceName} · ${t('thisComputer')}`;
@@ -583,7 +662,9 @@ function escapeHtml(s) {
 // ---------- Firewall ----------
 function showFirewall(fw) {
   $('fw-banner').classList.toggle('hidden', fw.allowed);
-  $('fw-detail').textContent = fw.allowed ? '' : `(${fw.detail})`;
+  // Ortak (Public) ağda izin kuralı işe yaramaz: uygulama bilinçli olarak orada dinlemez.
+  $('fw-detail').textContent = fw.allowed ? '' : fw.publicNetwork ? t('fwPublic') : `(${fw.detail})`;
+  $('fw-fix').classList.toggle('hidden', !!fw.publicNetwork);
 }
 
 async function checkFirewall() {
@@ -592,6 +673,7 @@ async function checkFirewall() {
   } catch (e) {
     // Durum okunamıyorsa kullanıcıyı yanıltma; bandı gizli bırak.
     $('fw-banner').classList.add('hidden');
+    $('fw-fix').classList.remove('hidden');
   }
 }
 
@@ -607,6 +689,8 @@ async function main() {
   $('open-folder').addEventListener('click', () => invoke('open_download_dir_cmd'));
   $('pick').addEventListener('click', pickFiles);
   $('clear').addEventListener('click', () => { selected = []; renderSelected(); });
+  $('text-paste').addEventListener('click', pasteIntoText);
+  $('text-input').addEventListener('input', renderDevices);
 
   const drop = $('drop');
   await listen('tauri://drag-enter', () => drop.classList.add('over'));
@@ -624,6 +708,7 @@ async function main() {
         downloadDir: $('s-dir').value,
         autostart: $('s-autostart').checked,
         askBeforeAccept: $('s-ask').checked,
+        explorerMenu: $('s-explorer').checked,
       });
       $('me').textContent = `${s.deviceName} · ${t('thisComputer')}`;
       $('s-status').textContent = t('saved');
@@ -668,6 +753,14 @@ async function main() {
   });
   await listen('send-progress', (e) => onSendProgress(e.payload));
   await listen('send-done', (e) => onSendDone(e));
+  // Gezgin'den (sağ tık menüsü, "Gönder") ya da tepsi menüsünden gelen dosyalar seçime eklenir.
+  // Dinleyici kaydedildikten sonra açılışta bekletilenler alınır; ikisi aynı dosyayı verirse
+  // addPaths tekrarı atar.
+  await listen('share-paths', (e) => {
+    addPaths(e.payload || []);
+    window.ui.showTab('send');
+  });
+  addPaths(await invoke('take_initial_paths'));
   await listen('language-changed', async () => {
     const s = await invoke('get_settings');
     lang = s.language || 'en';

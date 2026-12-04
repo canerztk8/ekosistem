@@ -12,19 +12,27 @@ const STRINGS = {
   en: {
     wantsToPair: '{name} wants to pair', enterCode: 'Enter this code on the device',
     codeNote: 'The code is valid for two minutes. If you did not start this request, close it.',
+    verifyTitle: 'Is this code shown on {name} too?', verifySub: 'Pairing check',
+    verifyNote: 'Pair only if both devices show the same code.',
+    verifyYes: 'Yes, same code', verifyNo: 'No',
     wantsToSend: '{name} wants to send files', filesCount: '{n} files · {size}', oneFile: '1 file · {size}',
     decline: 'Decline', accept: 'Accept', sentFiles: '{name} sent files', receivedCount: '{n} files received',
     oneReceived: '1 file received', openFolder: 'Open folder', transferDone: '{name}: transfer complete',
     sentCount: '{n} files sent', oneSent: '1 file sent', sentText: '{name} sent text',
+    sentLink: '{name} sent a link', openLink: 'Open link', linkCopied: 'The link is also copied to the clipboard',
     copiedToClipboard: 'Text copied to the clipboard', problem: 'Something went wrong', transferCancelled: 'Transfer cancelled',
   },
   tr: {
     wantsToPair: '{name} eşleşmek istiyor', enterCode: 'Bu kodu cihaza girin',
     codeNote: 'Kod iki dakika geçerlidir. Bu isteği siz başlatmadıysanız kapatın.',
+    verifyTitle: '{name} ekranında da bu kod mı var?', verifySub: 'Eşleşme doğrulaması',
+    verifyNote: 'Yalnızca iki cihazda da aynı kod görünüyorsa eşleşin.',
+    verifyYes: 'Evet, aynı kod', verifyNo: 'Hayır',
     wantsToSend: '{name} dosya göndermek istiyor', filesCount: '{n} dosya · {size}', oneFile: '1 dosya · {size}',
     decline: 'Reddet', accept: 'Kabul et', sentFiles: '{name} dosya gönderdi', receivedCount: '{n} dosya alındı',
     oneReceived: '1 dosya alındı', openFolder: 'Klasörü aç', transferDone: '{name}: aktarım tamam',
     sentCount: '{n} dosya gönderildi', oneSent: '1 dosya gönderildi', sentText: '{name} metin gönderdi',
+    sentLink: '{name} bir bağlantı gönderdi', openLink: 'Bağlantıyı aç', linkCopied: 'Bağlantı panoya da kopyalandı',
     copiedToClipboard: 'Metin panoya kopyalandı', problem: 'Bir sorun oluştu', transferCancelled: 'Gönderim iptal edildi',
   },
 };
@@ -87,6 +95,25 @@ function render(msg) {
       schedule(115000);
       break;
     }
+    case 'pairVerify': {
+      // İki ekranda da aynı olan kod: kullanıcı "Evet" demeden eşleşme tamamlanmaz.
+      head.querySelector('.title').textContent = t('verifyTitle', { name: msg.peerName });
+      head.querySelector('.sub').textContent = t('verifySub');
+      const code = document.createElement('div');
+      code.className = 'pin';
+      code.textContent = String(msg.code ?? '').replace(/^(\d{3})(\d{3})$/, '$1 $2');
+      const text = document.createElement('div');
+      text.className = 'text';
+      text.textContent = t('verifyNote');
+      actions.append(
+        button(t('verifyNo'), 'ghost', () => { invoke('band_result', { requestId: msg.requestId, value: false }); hide(); }),
+        button(t('verifyYes'), 'primary', () => { invoke('band_result', { requestId: msg.requestId, value: true }); hide(); }),
+      );
+      band.append(head, code, text, actions, close);
+      // Sunucu 20 saniyede vazgeçer; bant ondan önce kapanır.
+      schedule(19000);
+      break;
+    }
     case 'accept': {
       const total = (msg.files || []).reduce((s, f) => s + (f.size || 0), 0);
       head.querySelector('.title').textContent = t('wantsToSend', { name: msg.peerName });
@@ -123,10 +150,23 @@ function render(msg) {
       break;
     }
     case 'clipboard': {
-      head.querySelector('.title').textContent = t('sentText', { name: msg.peerName });
-      head.querySelector('.sub').textContent = t('copiedToClipboard');
-      band.append(head, close);
-      schedule(4000);
+      // Karşı cihazdan gelen metin panoya kopylanır; içinde web bağlantısı varsa tek tıkla açılır.
+      const link = typeof msg.link === 'string' ? msg.link : null;
+      head.querySelector('.title').textContent = link ? t('sentLink', { name: msg.peerName }) : t('sentText', { name: msg.peerName });
+      head.querySelector('.sub').textContent = link ? t('linkCopied') : t('copiedToClipboard');
+      band.appendChild(head);
+      if (msg.text) {
+        const preview = document.createElement('div');
+        preview.className = 'names';
+        preview.textContent = msg.text;
+        band.appendChild(preview);
+      }
+      if (link) {
+        actions.appendChild(button(t('openLink'), 'primary', () => { invoke('open_url', { url: link }); hide(); }));
+        band.appendChild(actions);
+      }
+      band.appendChild(close);
+      schedule(link ? 15000 : 6000);
       break;
     }
     case 'error': {

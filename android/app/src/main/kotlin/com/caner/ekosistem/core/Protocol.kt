@@ -5,12 +5,41 @@ import org.json.JSONObject
 
 /** docs/PROTOCOL.md ile aynı kurallar; alan adları camelCase. */
 object Protocol {
-    const val VERSION = 1
+    /** Sürüm 2: eşleşme doğrulama kodu ve taahhütle yapılır; iki uygulama birlikte güncellenmelidir. */
+    const val VERSION = 2
     const val DEFAULT_PORT = 43110
     const val UDP_PORT = 43111
     const val SERVICE_TYPE = "_ekosistem._tcp"
     const val PLATFORM = "android"
     const val MAX_FILES_PER_TRANSFER = 2000
+    /** Kimlik doğrulamasız uç noktalarda gövde üst sınırı (bayt). */
+    const val MAX_JSON_BODY_BYTES = 1 shl 20
+    const val MAX_TEXT_CHARS = 100_000
+    const val MAX_FILE_NAME_CHARS = 255
+    const val MAX_MIME_CHARS = 128
+    const val MAX_DEVICE_NAME_CHARS = 32
+
+    private val FILE_ID = Regex("^[A-Za-z0-9_-]{1,128}$")
+    private val FINGERPRINT = Regex("^[0-9a-f]{64}$")
+
+    fun isFileId(id: String): Boolean = FILE_ID.matches(id)
+
+    /** 64 küçük harf onaltılık karakterli sertifika parmak izi; eşleşme kayıtlarına yalnızca bu kabul edilir. */
+    fun isFingerprint(s: String): Boolean = FINGERPRINT.matches(s)
+
+    /** `prepare` gövdesindeki bir dosya kaydının uzunluk ve biçim kuralları (Windows tarafıyla aynı). */
+    fun isFileDescValid(id: String, name: String, mime: String): Boolean =
+        isFileId(id) && name.isNotBlank() &&
+            name.codePointCount(0, name.length) <= MAX_FILE_NAME_CHARS &&
+            mime.codePointCount(0, mime.length) <= MAX_MIME_CHARS
+
+    /** Cihaz adı: en fazla 32 Unicode karakter; fazlası kırpılır. */
+    fun boundedName(name: String): String {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return "Unknown"
+        val end = trimmed.offsetByCodePoints(0, minOf(MAX_DEVICE_NAME_CHARS, trimmed.codePointCount(0, trimmed.length)))
+        return trimmed.substring(0, end)
+    }
 }
 
 data class Peer(
@@ -81,7 +110,7 @@ data class DeviceInfo(
     companion object {
         fun fromJson(o: JSONObject) = DeviceInfo(
             id = o.optString("id", ""),
-            name = o.optString("name", "Unknown"),
+            name = Protocol.boundedName(o.optString("name", "Unknown")),
             platform = o.optString("platform", ""),
             version = o.optInt("version", 1),
             paired = o.optBoolean("paired", false),
@@ -89,22 +118,43 @@ data class DeviceInfo(
     }
 }
 
-/** `/v1/pair` yanıtından eşleşmiş cihaz kaydı. */
-data class PairResult(val peer: Peer, val remoteCertFp: String) {
+/**
+ * `/v1/pair` yanıtı: karşı tarafın kimliği, sertifika parmak izi ve eşleşme anlık anahtarı.
+ * Sır yanıtta **yoktur**; iki taraf da ortak ECDH sırrından türetir.
+ */
+data class PairChallenge(
+    val peerId: String,
+    val peerName: String,
+    val platform: String,
+    val certFp: String,
+    /** X9.62 sıkıştırılmamış P-256 genel anahtarı (65 bayt). */
+    val publicKey: ByteArray,
+    val nonce: ByteArray,
+) {
     companion object {
-        fun fromJson(o: JSONObject): PairResult {
-            val peer = Peer(
-                id = o.getString("id"),
-                name = o.optString("name", "Unknown"),
+        fun fromJson(o: JSONObject): PairChallenge {
+            val certFp = o.optString("certFp", "")
+            if (!Protocol.isFingerprint(certFp)) {
+                throw SenderException("the other device did not present a valid certificate fingerprint")
+            }
+            val publicKey = Pairing.parseHex(o.optString("publicKey", ""), 65)
+                ?: throw SenderException("invalid public key in the pairing response")
+            val nonce = Pairing.parseHex(o.optString("nonce", ""), 32)
+                ?: throw SenderException("invalid nonce in the pairing response")
+            return PairChallenge(
+                peerId = o.optString("id", ""),
+                peerName = o.optString("name", "Unknown"),
                 platform = o.optString("platform", ""),
-                fingerprint = o.optString("certFp", ""),
-                secret = o.getString("secret"),
-                pairedAt = Util.nowMillis(),
+                certFp = certFp,
+                publicKey = publicKey,
+                nonce = nonce,
             )
-            return PairResult(peer, o.optString("certFp", ""))
         }
     }
 }
+
+/** Eşleşme tamamlandığında oluşan kayıt; `remoteCertFp` sonraki bağlantılarda sabitlenir. */
+data class PairResult(val peer: Peer, val remoteCertFp: String)
 
 /** UDP yayın duyurusu (`reply` true ise karşılıklı duyuru zinciri oluşmaz). */
 data class UdpHello(
@@ -135,11 +185,12 @@ data class UdpHello(
             if (o.optString("t") != "hello") return null
             val id = o.optString("id")
             val port = o.optInt("port", 0)
-            if (id.isEmpty() || port !in 1..65535) return null
+            if (id.isEmpty() || id.length > 64 || port !in 1..65535) return null
             return UdpHello(
                 id = id,
-                name = o.optString("name", "Unknown"),
-                platform = o.optString("platform", ""),
+                // Ağdan gelen ad kırpılır; 500 karakterlik "ad" ile bildirim/liste şişirilemez.
+                name = Protocol.boundedName(o.optString("name", "Unknown")),
+                platform = o.optString("platform", "").take(16),
                 port = port,
                 reply = o.optBoolean("reply", false),
             )

@@ -22,8 +22,8 @@ android {
         applicationId = "com.caner.ekosistem"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     signingConfigs {
@@ -55,6 +55,12 @@ android {
         compose = true
     }
 
+    testOptions {
+        // JVM birim testlerinde Android çağrıları (ör. PDFBox'ın android.util.Log kullanımı) hata
+        // yerine varsayılan değer döner; böylece saf Kotlin PDF üretimi bilgisayarda test edilir.
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF")
     }
@@ -64,6 +70,21 @@ kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
+}
+
+// PDFBox-Android yazı tipi kaynaklarını (CMap, glyph listeleri) AAR'ın assets/ klasöründen çıkarıp
+// birim testlerinin sınıf yoluna ekler; telefonda aynı dosyaları PDFBoxResourceLoader.init yükler.
+val pdfboxAar: Configuration by configurations.creating
+
+val extractPdfboxAssets by tasks.registering(Sync::class) {
+    description = "Extracts PDFBox-Android resources (assets/) onto the unit test classpath."
+    from(pdfboxAar.elements.map { aarFiles -> aarFiles.map { project.zipTree(it) } }) {
+        include("assets/com/tom_roush/**")
+        // Sınıf yolu kökü assets/ olmalı: com/tom_roush/... kaynak olarak bulunur.
+        eachFile { relativePath = RelativePath(true, *relativePath.segments.drop(1).toTypedArray()) }
+        includeEmptyDirs = false
+    }
+    into(layout.buildDirectory.dir("pdfbox-test-assets"))
 }
 
 dependencies {
@@ -85,6 +106,24 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
 
+    // Kamera (uygulama içi) ve belge tarayıcı. Sürümler compileSdk 35 ile uyumlu olanlar.
+    val camerax = "1.4.2"
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+    // Taranmış sayfaların aranabilir PDF olarak yazılması (görünmez metin katmanı için gömülü yazı tipi).
+    // Kütüphanenin getirdiği eski BouncyCastle 1.72 (bcprov/bcutil/bcpkix), uygulamanın kullandığı jdk18on
+    // sürümüyle aynı sınıfları içerdiği için tümüyle dışlanır; PDF yazımı için gerekmezler.
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0") {
+        exclude(group = "org.bouncycastle")
+    }
+    // Aynı kütüphanenin AAR'ı birim testlerinde kaynak dosyalarını çıkarmak için (bkz. extractPdfboxAssets).
+    pdfboxAar("com.tom-roush:pdfbox-android:2.0.27.0")
+    // Metin tanıma (Latin alfabeleri, Türkçe dahil); model uygulamanın içinde, çevrimdışı çalışır.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }
@@ -94,4 +133,14 @@ tasks.withType<Test>().configureEach {
     systemProperty("eks.interop", System.getProperty("eks.interop") ?: "")
     systemProperty("eks.rustExe", System.getProperty("eks.rustExe") ?: "")
     systemProperty("eks.dir", System.getProperty("eks.dir") ?: "")
+}
+
+// PDFBox-Android yazı tipi kaynaklarını AAR'ın assets/ klasöründen okur (telefonda
+// PDFBoxResourceLoader.init ile). JVM testinde aynı dosyalar sınıf yoluna eklenir. AGP test görevinin
+// sınıf yolunu kendisi kurduğu için bu ekleme değerlendirme sonrasında yapılır.
+afterEvaluate {
+    tasks.withType<Test>().configureEach {
+        dependsOn(extractPdfboxAssets)
+        classpath += files(extractPdfboxAssets)
+    }
 }

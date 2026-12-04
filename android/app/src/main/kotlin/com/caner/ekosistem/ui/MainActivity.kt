@@ -65,7 +65,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
 import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.Container
 import com.caner.ekosistem.EkosistemApp
@@ -76,6 +75,8 @@ import com.caner.ekosistem.ReceivedItem
 import com.caner.ekosistem.core.Device
 import com.caner.ekosistem.core.Discovery
 import com.caner.ekosistem.core.MediaStoreSink
+import com.caner.ekosistem.core.Util
+import com.caner.ekosistem.service.ListenService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -108,7 +109,10 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         stopJob?.cancel()
+        container.screenShown()
         container.startReceiver()
+        // "Arka planda al" açık ama servis telefon ya da sistem tarafından durdurulmuşsa yeniden başlat.
+        if (container.backgroundReceiving()) ListenService.start(this)
         startDiscovery()
         askNotificationPermission()
     }
@@ -118,9 +122,16 @@ class MainActivity : ComponentActivity() {
         discovery?.stop()
         discovery = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        container.screenHidden()
+        // Arka planda alma açıksa alıcıyı dinleme servisi çalıştırır; burada yalnızca cihaz listesi temizlenir.
+        if (container.backgroundReceiving()) {
+            container.clearDevices()
+            return
+        }
         // Ekran dönme gibi kısa aralar için alıcıyı 15 saniye açık tut; sonra tamamen kapat.
-        // Dosya alınıyorsa aktarımın bitmesi beklenir (yarım kalmasın).
-        stopJob = lifecycleScope.launch {
+        // Dosya alınıyorsa aktarımın bitmesi beklenir (yarım kalmasın). İş etkinliğe değil uygulamaya
+        // bağlıdır: geri tuşuyla çıkıldığında alıcı açık kalmaz.
+        stopJob = container.appScope.launch {
             delay(15_000)
             withTimeoutOrNull(RECEIVE_WAIT_MS) { container.incoming.first { it == null } }
             container.stopReceiver()
@@ -136,10 +147,18 @@ class MainActivity : ComponentActivity() {
             peers = container.peers,
             onFound = { device -> main.post { container.upsertDevice(device) } },
             onLost = { device -> main.post { container.removeDevice(device.id) } },
+            // Arka planda alma açıksa mDNS kaydını dinleme servisi tutar; ikisi birden kaydolmaz.
+            registerService = !container.backgroundReceiving(),
         )
         discovery = d
         d.start()
         d.setAnnouncing(true)
+    }
+
+    /** "Arka planda al" ayarı değişince keşfi yeniden kurar: mDNS kaydının sahibi değişmiştir. */
+    fun restartDiscovery() {
+        discovery?.stop()
+        startDiscovery()
     }
 
     private fun askNotificationPermission() {
@@ -163,7 +182,9 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
     val receiver by container.receiver.collectAsStateWithLifecycle()
     val incoming by container.incoming.collectAsStateWithLifecycle()
     val pairRequest by container.pairRequest.collectAsStateWithLifecycle()
+    val pairVerify by container.pairVerify.collectAsStateWithLifecycle()
     val message by container.message.collectAsStateWithLifecycle()
+    val clipboardNotice by container.clipboard.collectAsStateWithLifecycle()
     val devices by container.devices.collectAsStateWithLifecycle()
     val received by container.received.collectAsStateWithLifecycle()
     val peersVersion by container.peersVersion.collectAsStateWithLifecycle()
@@ -177,8 +198,10 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
     var renaming by remember { mutableStateOf<Device?>(null) }
     var deleting by remember { mutableStateOf<ReceivedItem?>(null) }
     var addingAddress by remember { mutableStateOf(false) }
+    var sendingText by remember { mutableStateOf(false) }
     var update by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
     var autoUpdate by remember { mutableStateOf(container.autoUpdateCheck()) }
+    var showBackgroundSetup by remember { mutableStateOf(false) }
 
     /** En son sürümü GitHub'dan sorar; elle istendiyse sonuç her durumda gösterilir. */
     fun checkForUpdate(manual: Boolean) {
@@ -228,6 +251,25 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
             container.consumeMessage()
         }
     }
+    // Panoya kopyalanan metin; içinde bağlantı varsa tek dokunuşla açılması sunulur.
+    LaunchedEffect(clipboardNotice) {
+        val notice = clipboardNotice ?: return@LaunchedEffect
+        val link = notice.link
+        if (link == null) {
+            snackbar.showSnackbar(context.getString(R.string.clipboard_received, notice.peerName))
+        } else {
+            val result = snackbar.showSnackbar(
+                context.getString(R.string.link_received, notice.peerName),
+                actionLabel = context.getString(R.string.open_link),
+                duration = androidx.compose.material3.SnackbarDuration.Long,
+            )
+            // Yalnızca kullanıcı "Bağlantıyı aç"a dokunduysa açılır; açan uygulama yoksa haber verilir.
+            if (result == androidx.compose.material3.SnackbarResult.ActionPerformed && !openLink(context, link)) {
+                snackbar.showSnackbar(context.getString(R.string.no_app_to_open_link))
+            }
+        }
+        container.consumeClipboard()
+    }
     LaunchedEffect(peersVersion) { probeStaticAddresses(container) }
     // Dosya alınırken ekranın kapanması (ve 15 saniye sonra alıcının durması) engellenir.
     LaunchedEffect(incoming) {
@@ -244,6 +286,7 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
             TopAppBar(
                 title = { Text(stringResource(R.string.app_name)) },
                 actions = {
+                    TextButton(onClick = { sendingText = true }) { Text(stringResource(R.string.send_text)) }
                     TextButton(onClick = { addingAddress = true }) { Text(stringResource(R.string.add_ip)) }
                     IconButton(onClick = { menuOpen = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more))
@@ -269,6 +312,18 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
                                 container.setAutoUpdateCheck(autoUpdate)
                             },
                         )
+                        // Ekran kapalıyken de bilgisayar dosya gönderebilsin; ilk açılışta kurulum rehberi gösterilir.
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.background_receive)) },
+                            trailingIcon = { Checkbox(checked = container.backgroundReceiving(), onCheckedChange = null) },
+                            onClick = {
+                                menuOpen = false
+                                val enabled = !container.backgroundReceiving()
+                                ListenService.setEnabled(context, enabled)
+                                (context as? MainActivity)?.restartDiscovery()
+                                if (enabled && needsBackgroundSetup(context)) showBackgroundSetup = true
+                            },
+                        )
                     }
                 },
             )
@@ -281,6 +336,7 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { ReceiverCard(receiver, incoming) }
+            item { QuickActions() }
             item { SectionTitle(stringResource(R.string.section_devices)) }
             if (devices.isEmpty()) {
                 item {
@@ -335,6 +391,16 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
     if (addingAddress) {
         AddAddressDialog(container) { addingAddress = false }
     }
+    if (sendingText) {
+        SendTextDialog(
+            container = container,
+            onDismiss = { sendingText = false },
+            onSent = { name ->
+                sendingText = false
+                scope.launch { snackbar.showSnackbar(context.getString(R.string.text_sent, name)) }
+            },
+        )
+    }
     renaming?.let { device -> RenameDialog(container, device) { renaming = null } }
     deleting?.let { item ->
         AlertDialog(
@@ -365,8 +431,32 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
         )
     }
     pairRequest?.let { PairCodeDialog(it) { container.dismissPairRequest() } }
+    pairVerify?.let { PairVerifyDialog(it) { confirmed -> container.answerPairVerify(confirmed) } }
     if (update != UpdateState.Idle) {
         UpdateDialog(update) { update = UpdateState.Idle }
+    }
+    if (showBackgroundSetup) {
+        BackgroundSetupDialog { showBackgroundSetup = false }
+    }
+}
+
+/** Kamera, belge tarayıcı ve tarama kitaplığına giden üç düğme. */
+@Composable
+private fun QuickActions() {
+    val context = LocalContext.current
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { CameraActivity.start(context, CameraActivity.MODE_PHOTO) }, modifier = Modifier.weight(1f)) {
+            Text(stringResource(R.string.camera_button))
+        }
+        Button(onClick = { CameraActivity.start(context, CameraActivity.MODE_SCAN) }, modifier = Modifier.weight(1f)) {
+            Text(stringResource(R.string.scan_button))
+        }
+        TextButton(
+            onClick = { context.startActivity(Intent(context, ScanLibraryActivity::class.java)) },
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(stringResource(R.string.scans_button))
+        }
     }
 }
 
@@ -575,6 +665,19 @@ private fun LanguageDialog(container: Container, onDismiss: () -> Unit, onPicked
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
+}
+
+/** Yalnızca uygulamanın tanıdığı biçimdeki web bağlantısını açar; açan uygulama yoksa false döner. */
+private fun openLink(context: Context, url: String): Boolean {
+    if (Util.firstLink(url) != url) return false
+    return try {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        true
+    } catch (e: ActivityNotFoundException) {
+        false
+    }
 }
 
 private fun openUri(context: Context, location: String) {

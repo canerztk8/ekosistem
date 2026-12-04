@@ -11,12 +11,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Test arayüzü: PIN'leri ve bildirimleri kaydeder; kabul kararını önceden belirler.
+/// Test arayüzü: PIN'leri, doğrulama kodlarını ve bildirimleri kaydeder; kabul ve kod
+/// onayı kararları önceden belirlenir.
 #[derive(Default)]
 struct TestUi {
     pins: Mutex<Vec<(String, String)>>,
     accept: AtomicBool,
+    /// Varsayılan: kullanıcı iki ekrandaki kodun aynı olduğunu onaylar.
+    confirm: AtomicBool,
+    codes: Mutex<Vec<(String, String)>>,
+    paired: Mutex<Vec<Peer>>,
     received: Mutex<Vec<(String, Vec<ReceivedFile>)>>,
+}
+
+impl TestUi {
+    fn new() -> Self {
+        Self {
+            confirm: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
 }
 
 impl UiHooks for TestUi {
@@ -27,8 +41,20 @@ impl UiHooks for TestUi {
             .push((peer_name.to_string(), pin.to_string()));
     }
 
+    fn confirm_pair<'a>(&'a self, peer_name: &'a str, code: &'a str) -> BoxFuture<'a, bool> {
+        self.codes
+            .lock()
+            .unwrap()
+            .push((peer_name.to_string(), code.to_string()));
+        Box::pin(async move { self.confirm.load(Ordering::Relaxed) })
+    }
+
     fn ask_accept<'a>(&'a self, _peer: &'a str, _files: &'a [FileDesc]) -> BoxFuture<'a, bool> {
         Box::pin(async move { self.accept.load(Ordering::Relaxed) })
+    }
+
+    fn on_paired(&self, peer: &Peer) {
+        self.paired.lock().unwrap().push(peer.clone());
     }
 
     fn on_received(&self, peer_name: &str, files: &[ReceivedFile]) {
@@ -56,10 +82,8 @@ async fn start_node(tag: &str, ask_before_accept: bool) -> Node {
     let identity = Identity::load_or_create(&data, &format!("Node-{tag}")).unwrap();
     let peers = PeerStore::load(&data).unwrap();
     let settings = Settings::load(&data, &downloads).unwrap();
-    if ask_before_accept {
-        settings.update(|s| s.ask_before_accept = true).unwrap();
-    }
-    let ui = Arc::new(TestUi::default());
+    settings.update(|s| s.ask_before_accept = ask_before_accept).unwrap();
+    let ui = Arc::new(TestUi::new());
     let core = Arc::new(Core::new(identity, peers, settings, ui.clone()));
     let (listener, port) = bind_listener(0, false).await.unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -101,16 +125,30 @@ async fn write_files(dir: &Path) -> Vec<PathBuf> {
     vec![small, big, empty, weird]
 }
 
-async fn pair(a: &Node, b: &Node) -> Peer {
+/// Tam eşleşme: PIN, taahhüt, kod onayı. Dönen: başlatanın gördüğü kod ve eşleşmiş kayıt.
+async fn pair_with_code(a: &Node, b: &Node) -> (Peer, String) {
     let initiator = Client::unpinned(localhost(), b.port).unwrap();
     initiator.pair_start(&a.core.identity).await.unwrap();
     let pins = b.ui.pins.lock().unwrap().clone();
     assert_eq!(pins.len(), 1, "karşı taraf bir PIN göstermiş olmalı");
     assert_eq!(pins[0].0, a.core.identity.name);
-    let resp = initiator.pair(&a.core.identity, &pins[0].1).await.unwrap();
-    assert_eq!(resp.id, b.core.identity.id);
-    assert_eq!(resp.cert_fp, b.core.identity.fingerprint);
-    resp.to_peer()
+    let mut pairing = Pairing::generate().unwrap();
+    let code = initiator
+        .pair(&a.core.identity, &pins[0].1, &mut pairing)
+        .await
+        .unwrap();
+    let peer = initiator
+        .confirm_pair(&a.core.identity, pairing)
+        .await
+        .unwrap();
+    assert_eq!(peer.id, b.core.identity.id);
+    assert_eq!(peer.fingerprint, b.core.identity.fingerprint);
+    assert_eq!(peer.secret.len(), 64);
+    (peer, code)
+}
+
+async fn pair(a: &Node, b: &Node) -> Peer {
+    pair_with_code(a, b).await.0
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -130,18 +168,34 @@ async fn pair_and_transfer_roundtrip() {
         .await;
     assert!(bad.is_err());
 
-    // Yanlış PIN reddedilir, doğru PIN eşleşir ve tek kullanımlıktır.
+    // Yanlış PIN reddedilir, doğru PIN tek kullanımlıktır ve eşleşme yalnızca kod onayıyla tamamlanır.
     probe.pair_start(&a.core.identity).await.unwrap();
     let pin = b.ui.pins.lock().unwrap().last().unwrap().1.clone();
     let wrong = if pin == "000000" { "111111" } else { "000000" };
-    assert!(probe.pair(&a.core.identity, wrong).await.is_err());
-    let resp = probe.pair(&a.core.identity, &pin).await.unwrap();
-    assert!(probe.pair(&a.core.identity, &pin).await.is_err(), "PIN tek kullanımlık");
-    assert!(b.core.peers.get(&a.core.identity.id).is_some(), "alan taraf kaydetmeli");
-    assert_eq!(resp.secret.len(), 64);
+    let mut p1 = Pairing::generate().unwrap();
+    assert!(probe.pair(&a.core.identity, wrong, &mut p1).await.is_err());
+    let mut p2 = Pairing::generate().unwrap();
+    let code = probe.pair(&a.core.identity, &pin, &mut p2).await.unwrap();
+    assert_eq!(code.len(), 6);
+    assert!(
+        b.core.peers.get(&a.core.identity.id).is_none(),
+        "kod onaylanmadan eşleşme kaydedilmemeli"
+    );
+    assert!(
+        probe.pair(&a.core.identity, &pin, &mut Pairing::generate().unwrap()).await.is_err(),
+        "PIN tek kullanımlık"
+    );
+    let peer_b = probe.confirm_pair(&a.core.identity, p2).await.unwrap();
+    let stored = b.core.peers.get(&a.core.identity.id).expect("alan taraf kaydetmeli");
+    assert_eq!(stored.secret, peer_b.secret, "iki taraf aynı sırrı türetmeli");
+    assert_eq!(stored.secret.len(), 64);
+    assert_eq!(stored.fingerprint, a.core.identity.fingerprint);
+    // Alan tarafın ekranında başlatanın gördüğü kod görünmeli.
+    let codes = b.ui.codes.lock().unwrap().clone();
+    assert_eq!(codes.last().unwrap().1, code);
+    assert_eq!(codes.last().unwrap().0, a.core.identity.name);
 
     // Sabitlemeli istemci ile gerçek aktarım.
-    let peer_b = resp.to_peer();
     let client = Client::pinned(&peer_b, localhost(), b.port).unwrap();
     assert!(client.info(&a.core.identity.id).await.unwrap().paired);
     client.health().await.unwrap();
@@ -182,10 +236,10 @@ async fn pair_and_transfer_roundtrip() {
     while let Some(e) = rd.next_entry().await.unwrap() {
         entries.push(e);
     }
-    assert_eq!(entries.len(), 4, ".part dosyası kalmamalı");
+    assert_eq!(entries.len(), 4, "yarım dosya kalmamalı");
     assert!(entries
         .iter()
-        .all(|e| !e.path().to_string_lossy().ends_with(".part")));
+        .all(|e| !e.path().to_string_lossy().ends_with(PART_EXT)));
 
     // Alan taraf bildirimi tam dosya listesiyle gelir.
     let received = b.ui.received.lock().unwrap().clone();
@@ -408,4 +462,284 @@ async fn discovery_restarts_repeatedly_under_broadcast_traffic() {
         rounds_with_event >= 10,
         "türlerin çoğunda keşif çalışmalı: {rounds_with_event}/12"
     );
+}
+
+// ---------- Eşleşme v2, gövde sınırı, boyut denetimi, dayanıklılık ----------
+
+/// Eski istemciler (taahhütsüz) ve geçersiz parmak iziyle eşleşme kurulmaz; güvenli olmayan
+/// akışa düşülmez (aşağı-çekme saldırısı).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_requires_commit_and_valid_fingerprint() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let initiator = Client::unpinned(localhost(), b.port).unwrap();
+
+    initiator.pair_start(&a.core.identity).await.unwrap();
+    let pin = b.ui.pins.lock().unwrap().last().unwrap().1.clone();
+    let legacy = initiator
+        .call_json(
+            reqwest::Method::POST,
+            "/v1/pair",
+            Some(&serde_json::json!({
+                "id": a.core.identity.id, "name": "A", "platform": "windows",
+                "pin": pin, "certFp": a.core.identity.fingerprint,
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{legacy:#}").contains("update"),
+        "eski istemci güncellemeye yönlendirilmeli: {legacy:#}"
+    );
+
+    initiator.pair_start(&a.core.identity).await.unwrap();
+    let pin = b.ui.pins.lock().unwrap().last().unwrap().1.clone();
+    let bad_fp = initiator
+        .call_json(
+            reqwest::Method::POST,
+            "/v1/pair",
+            Some(&serde_json::json!({
+                "id": a.core.identity.id, "name": "A", "platform": "windows",
+                "pin": pin, "certFp": "not-a-fingerprint", "commit": "00".repeat(32),
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{bad_fp:#}").contains("400"),
+        "geçersiz parmak izi reddedilmeli: {bad_fp:#}"
+    );
+    assert!(b.core.peers.list().is_empty());
+}
+
+/// Kullanıcı kabul eden ekranda "kod aynı" demezse eşleşme yapılmaz; iki tarafta da kayıt kalmaz.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_fails_when_user_rejects_code() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    b.ui.confirm.store(false, Ordering::Relaxed);
+    let initiator = Client::unpinned(localhost(), b.port).unwrap();
+    initiator.pair_start(&a.core.identity).await.unwrap();
+    let pin = b.ui.pins.lock().unwrap().last().unwrap().1.clone();
+    let mut pairing = Pairing::generate().unwrap();
+    let code = initiator.pair(&a.core.identity, &pin, &mut pairing).await.unwrap();
+    assert!(b.ui.codes.lock().unwrap().is_empty(), "verify gelmeden kod hesaplanmaz");
+    let err = initiator
+        .confirm_pair(&a.core.identity, pairing)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("the other device declined the pairing"),
+        "ret yanıtı açıkça bildirilmeli: {err:#}"
+    );
+    assert_eq!(b.ui.codes.lock().unwrap().last().unwrap().1, code);
+    assert!(b.core.peers.list().is_empty());
+}
+
+/// Taahhütten farklı bir genel anahtarla doğrulama yapılamaz: ortadaki adam, başlatanın
+/// taahhüdünü kendi anahtarıyla tamamlayamaz.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_rejects_key_that_breaks_commitment() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let initiator = Client::unpinned(localhost(), b.port).unwrap();
+    initiator.pair_start(&a.core.identity).await.unwrap();
+    let pin = b.ui.pins.lock().unwrap().last().unwrap().1.clone();
+    let mut pairing = Pairing::generate().unwrap();
+    initiator.pair(&a.core.identity, &pin, &mut pairing).await.unwrap();
+    // Saldırganın anahtarı: taahhüdü başlatanınkidir ama anahtar kendi.
+    let attacker = Ephemeral::generate().unwrap();
+    let err = initiator
+        .call_json(
+            reqwest::Method::POST,
+            "/v1/pair/verify",
+            Some(&serde_json::json!({
+                "id": a.core.identity.id,
+                "commit": pairing.commit(),
+                "publicKey": hex::encode(attacker.public_key()),
+                "nonce": hex::encode(attacker.nonce()),
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("400"),
+        "taahhüt uyuşmazlığı reddedilmeli: {err:#}"
+    );
+    assert!(b.core.peers.list().is_empty());
+    assert!(b.ui.codes.lock().unwrap().is_empty(), "kod gösterilmeden reddedilmeli");
+}
+
+/// Bir IP 10 dakikada en fazla üç eşleşme başlatabilir; eşleşmeler tamamlansa bile sayılır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_start_is_rate_limited_per_ip() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    for _ in 0..MAX_PAIR_STARTS_PER_IP {
+        let initiator = Client::unpinned(localhost(), b.port).unwrap();
+        initiator.pair_start(&a.core.identity).await.unwrap();
+        let pin = b.ui.pins.lock().unwrap().last().unwrap().1.clone();
+        let mut pairing = Pairing::generate().unwrap();
+        initiator.pair(&a.core.identity, &pin, &mut pairing).await.unwrap();
+        initiator.confirm_pair(&a.core.identity, pairing).await.unwrap();
+    }
+    let again = Client::unpinned(localhost(), b.port).unwrap();
+    let err = again.pair_start(&a.core.identity).await.unwrap_err();
+    assert!(format!("{err:#}").contains("429"), "dördüncü başlatma reddedilmeli: {err:#}");
+}
+
+/// Kimlik doğrulamasız uç noktaya büyük gövde belleğe alınmadan reddedilir (413). Gövde sınırın
+/// hemen üstünde tutulur: sunucu gövdenin tamamı okunmadan yanıtı yazar, istemci 413'ü görür.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthenticated_json_body_is_limited() {
+    let a = start_node("a", false).await;
+    let big = serde_json::json!({
+        "id": "x", "name": "n".repeat(MAX_JSON_BODY_BYTES + 64 * 1024), "platform": "windows"
+    });
+    let err = Client::unpinned(localhost(), a.port)
+        .unwrap()
+        .call_json(reqwest::Method::POST, "/v1/pair/start", Some(&big))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("413"),
+        "gövde sınırı 413 ile reddetmeli: {err:#}"
+    );
+    assert!(a.ui.pins.lock().unwrap().is_empty());
+}
+
+/// Eşleşmiş cihaz bile prepare'da bildirilenden büyük gövde gönderemez.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_rejects_content_length_mismatch() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let peer = pair(&a, &b).await;
+    let client = Client::pinned(&peer, localhost(), b.port).unwrap();
+    let prep = client
+        .call_json(
+            reqwest::Method::POST,
+            "/v1/transfer/prepare",
+            Some(&serde_json::json!({ "files": [{
+                "id": "f0", "name": "az.txt", "size": 10, "mime": "text/plain" }] })),
+        )
+        .await
+        .unwrap();
+    let tid = prep["transferId"].as_str().unwrap().to_string();
+    let err = client
+        .put_raw(&format!("/v1/transfer/{tid}/files/f0"), b"01234567890".to_vec())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("400"),
+        "boyut uyuşmazlığı reddedilmeli: {err:#}"
+    );
+    assert!(
+        tokio::fs::read_dir(&b.downloads).await.unwrap().next_entry().await.unwrap().is_none(),
+        "reddedilen gövdeden dosya kalmamalı"
+    );
+}
+
+/// Aşırı uzun dosya adı reddedilir; diskte yer yoksa aktarım başlamadan 507 döner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepare_rejects_bad_file_desc_and_checks_free_space() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let peer = pair(&a, &b).await;
+    let client = Client::pinned(&peer, localhost(), b.port).unwrap();
+    let bad = client
+        .call_json(
+            reqwest::Method::POST,
+            "/v1/transfer/prepare",
+            Some(&serde_json::json!({ "files": [{
+                "id": "f0", "name": "x".repeat(MAX_FILE_NAME_CHARS + 1), "size": 1, "mime": "x" }] })),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{bad:#}").contains("400"), "uzun ad reddedilmeli: {bad:#}");
+    #[cfg(windows)]
+    {
+        let huge = client
+            .call_json(
+                reqwest::Method::POST,
+                "/v1/transfer/prepare",
+                Some(&serde_json::json!({ "files": [{
+                    "id": "f0", "name": "dev.bin", "size": u64::MAX, "mime": "x" }] })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{huge:#}").contains("not enough free space"),
+            "yer yoksa açık bir hata verilmeli: {huge:#}"
+        );
+    }
+}
+
+/// Ağ hatasında (kullanıcı iptali değil) tamamlanan dosyalar karşı tarafta kalır ve bildirilir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_error_keeps_completed_files() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let peer = pair(&a, &b).await;
+    let client = Client::pinned(&peer, localhost(), b.port).unwrap();
+    let src = a._tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let first = src.join("a.txt");
+    let second = src.join("b.txt");
+    std::fs::write(&first, "birinci").unwrap();
+    std::fs::write(&second, "ikinci").unwrap();
+    let files = vec![OutgoingFile::new(&first), OutgoingFile::new(&second)];
+    // İlk dosya okunurken ikincisi kaybolur: ikinci PUT okuma hatası verir, aktarım "done" ile kapanır.
+    let err = client
+        .send_files(&files, move |p| {
+            if p.file_index == 0 && p.file_sent > 0 {
+                let _ = std::fs::remove_file(&second);
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("b.txt"),
+        "ikinci dosyanın hatası adıyla bildirilmeli: {err:#}"
+    );
+    let received = b.ui.received.lock().unwrap().clone();
+    assert_eq!(received.len(), 1, "tamamlanan dosya alıcıya bildirilmeli");
+    assert_eq!(received[0].1.len(), 1);
+    assert_eq!(received[0].1[0].name, "a.txt");
+    assert!(b.downloads.join("a.txt").exists());
+    assert!(b.core.transfers.lock().unwrap().is_empty(), "aktarım karşı tarafta kapanmalı");
+}
+
+/// Bozuk `peers.json` uygulamanın açılmasını engellemez: dosya kenara alınır, liste boş başlar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_peers_file_is_quarantined() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("peers.json"), "{ not json").unwrap();
+    let store = PeerStore::load(tmp.path()).unwrap();
+    assert!(store.list().is_empty());
+    let quarantined: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".corrupt-"))
+        .collect();
+    assert_eq!(quarantined.len(), 1, "bozuk dosya kenara alınmalı: {quarantined:?}");
+}
+
+/// Temizlik yalnız uygulamanın kendi uzantısına dokunur; tarayıcıların `.part` dosyaları kalır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_only_touches_own_part_files() {
+    let a = start_node("a", false).await;
+    let dir = a.core.download_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = dir.join(format!("eski.{PART_EXT}"));
+    let browser = dir.join("film.part");
+    std::fs::write(&own, b"yarim").unwrap();
+    std::fs::write(&browser, b"tarayici").unwrap();
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    for p in [&own, &browser] {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(two_hours_ago).unwrap();
+    }
+    a.core.cleanup_part_files().await;
+    assert!(!own.exists(), "uygulamanın eski yarım dosyası silinmeli");
+    assert!(browser.exists(), "başka programın .part dosyasına dokunulmamalı");
 }
