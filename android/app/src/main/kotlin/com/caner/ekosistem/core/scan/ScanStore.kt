@@ -1,10 +1,13 @@
 package com.caner.ekosistem.core.scan
 
+import com.caner.ekosistem.core.Protocol
 import com.caner.ekosistem.core.Util
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 /**
@@ -102,14 +105,12 @@ class ScanStore(val root: File) {
         val target = docFile(doc.id)
         val tmp = File(dir, "doc.json.tmp")
         tmp.writeText(doc.toJson().toString(), Charsets.UTF_8)
-        // Windows'ta yeniden adlandırma, hedef dosya varsa başarısız olur; önce eskisi silinir.
-        if (target.exists() && !target.delete()) {
+        // Eski kayıt yenisi yerine geçene kadar silinmez: arada kesilirse belge "yarım" sanılıp temizlenirdi.
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (e: IOException) {
             tmp.delete()
-            throw IOException("could not save the document")
-        }
-        if (!tmp.renameTo(target)) {
-            tmp.delete()
-            throw IOException("could not save the document")
+            throw IOException("could not save the document", e)
         }
     }
 
@@ -123,7 +124,12 @@ class ScanStore(val root: File) {
     }
 
     /** Belge adından gönderim/paylaşım için dosya adı yapar. */
-    fun fileNameFor(title: String): String = Util.sanitizeFileName(title) + ".pdf"
+    fun fileNameFor(title: String): String {
+        val clean = Util.sanitizeFileName(title)
+        // Uzantıyla birlikte protokolün ad sınırında kalmalı.
+        val keep = minOf(Protocol.MAX_FILE_NAME_CHARS - 4, clean.codePointCount(0, clean.length))
+        return clean.substring(0, clean.offsetByCodePoints(0, keep)) + ".pdf"
+    }
 
     companion object {
         const val FORMAT_VERSION = 1

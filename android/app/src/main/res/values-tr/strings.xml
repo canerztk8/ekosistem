@@ -11,10 +11,10 @@
     <string name="section_devices">Cihazlar</string>
     <string name="section_received">Bu oturumda alınanlar</string>
     <string name="no_received">Henüz dosya alınmadı.</string>
-    <string name="share_hint">Göndermek için: herhangi bir uygulamada Paylaş → Ekosistem\'ı seçin.</string>
+    <string name="share_hint">Herhangi bir uygulamadan da gönderebilirsiniz: Paylaş → Ekosistem.</string>
     <string name="receiver_on">Alıcı açık</string>
     <string name="receiver_off">Alıcı kapalı</string>
-    <string name="receiver_on_hint">Bu ekran açıkken bilgisayardan dosya alabilirsiniz. Bilgisayarda Ekosistem penceresini açıp bu telefonu seçin.</string>
+    <string name="receiver_on_hint">Bilgisayar bu telefona şu anda dosya gönderebilir. Bilgisayarda Ekosistem penceresini açıp bu telefonu seçin.</string>
     <string name="receiver_off_hint">Ekran kapandığında telefon dinlemez; pil tüketimi sıfıra iner.</string>
     <string name="computer_label">Bilgisayar</string>
     <string name="phone_label">Telefon</string>
@@ -39,7 +39,7 @@
     <string name="save">Kaydet</string>
     <string name="cancel">İptal</string>
     <string name="ok">Tamam</string>
-    <string name="device_name_saved">Cihaz adı kaydedildi (uygulama yeniden açıldığında kullanılır)</string>
+    <string name="device_name_saved">Cihaz adı kaydedildi</string>
     <string name="receiver_failed">Alıcı başlatılamadı: %1$s</string>
     <string name="paired_with">%1$s ile eşleşildi</string>
     <string name="received_one">%1$s: \'%2$s\' alındı</string>
@@ -49,7 +49,7 @@
     <string name="open_link">Bağlantıyı aç</string>
     <string name="no_app_to_open_link">Bu bağlantıyı açan uygulama yok</string>
 
-    <!-- Uygulma içinden metin ya da bağlantı gönderme -->
+    <!-- Uygulama içinden metin ya da bağlantı gönderme -->
     <string name="send_text_title">Metin ya da bağlantı gönder</string>
     <string name="send_text_hint">Bir metin ya da bağlantı yazın</string>
     <string name="paste">Yapıştır</string>
@@ -69,10 +69,8 @@
     <string name="pair_title">%1$s ile eşleş</string>
     <string name="pair_requesting">Karşı cihazdan kod isteniyor…</string>
     <string name="pair_enter_code">%1$s ekranında görünen 6 haneli kodu girin</string>
-    <string name="pair_start_failed">Eşleşme başlatılamadı: %1$s</string>
     <string name="code">Kod</string>
     <string name="wrong_code">Kod yanlış ya da süresi doldu</string>
-    <string name="pair_failed">Eşleşme başarısız: %1$s</string>
 
     <!-- Adres ekleme -->
     <string name="add_address_title">Cihaz adresi ekle</string>
@@ -121,8 +119,8 @@
     <string name="update_failed_checksum">İndirilen dosya doğrulanamadı. Lütfen yeniden deneyin.</string>
 
     <!-- Hatalar -->
-    <string name="err_cert">Cihaz sertifikası uyuşmuyor; eşleşmeyi yenileyin</string>
-    <string name="err_connect">Cihaza bağlanılamadı (kapalı ya da başka ağda)</string>
+    <string name="err_cert">Karşı cihazın sertifikası değişmiş; yeniden eşleşin</string>
+    <string name="err_connect">Cihaza ulaşılamadı. Orada Ekosistem\'in açık olduğundan ve iki cihazın aynı ağda olduğundan emin olun.</string>
     <string name="err_declined">Karşı cihaz aktarımı reddetti</string>
     <string name="err_cancelled">Gönderim iptal edildi</string>
     <string name="err_unknown">Bir sorun oluştu</string>
@@ -134,10 +132,8 @@
     <string name="pair_verify_hint">Yalnızca iki cihazda da aynı kod görünüyorsa eşleşin.</string>
     <string name="pair_verify_yes">Evet, aynı kod</string>
     <string name="pair_verify_no">Hayır</string>
-    <string name="pair_check_title">Kodu kontrol edin</string>
-    <string name="pair_check_text">%1$s ekranında da bu kod var mı? Yalnızca iki kod da aynıysa devam edin.</string>
+    <string name="pair_check_text">%1$s onayladı. Orada görünen kod bu muydu?</string>
     <string name="pair_check_yes">Kod aynı, eşleş</string>
-    <string name="pair_check_no">Vazgeç</string>
     <string name="pair_verify_rejected">Karşı cihaz doğrulama kodunu onaylamadı</string>
 
     <!-- Gönderim servisi bildirimleri -->
@@ -146,7 +142,6 @@
     <string name="notif_sending">Gönderiliyor: %1$s · %%%2$d</string>
     <string name="notif_sent">Gönderildi: %1$s</string>
     <string name="notif_failed">Gönderilemedi: %1$s</string>
-    <string name="notif_cancelled">Gönderim iptal edildi</string>
     <string name="channel_name">Dosya aktarımı</string>
     <string name="channel_receive">Gelen dosyalar</string>
     <string name="channel_received">Dosya geldi bildirimleri</string>
@@ -218,4 +213,28 @@
     <string name="scan_page_number">Sayfa %1$d</string>
     <string name="scan_recognized_text">Tanınan metin</string>
     <string name="scan_delete_confirm">\"%1$s\" silinsin mi? PDF ve sayfaları telefondan kaldırılır.</string>
+
+    <!-- Cihaz durumu, gönderme ve hatalar -->
+    <string name="send_files">Dosya gönder</string>
+    <string name="pair_again">Yeniden eşleş</string>
+    <string name="needs_pairing">Karşı cihazda eşleşme kalmamış</string>
+    <string name="offline_badge">Eşleşmiş, şu anda ulaşılamıyor</string>
+    <string name="unpair_confirm">\'%1$s\' ile eşleşme kaldırılsın mı? Dosya göndermek ya da almak için yeniden eşleşmeniz gerekir.</string>
+    <string name="unpaired_by">%1$s eşleşmeyi kaldırdı</string>
+    <string name="pair_waiting">Bu kodu %1$s ekranındakiyle karşılaştırın ve önce orada onaylayın…</string>
+    <string name="address_no_answer">%1$s adresinde Ekosistem yanıt vermedi. Adres kaydedildi, yeniden denenecek.</string>
+    <string name="no_file_picker">Bu telefonda dosya seçebilecek bir uygulama yok</string>
+    <string name="text_file_name">Metin.txt</string>
+    <string name="notif_pair_request">%1$s eşleşmek istiyor. Kod: %2$s</string>
+    <string name="notif_pair_verify">%1$s eşleşme kodunu onaylamanızı bekliyor. Açmak için dokunun.</string>
+    <string name="err_pairing_lost">Karşı cihaz bu telefonu artık tanımıyor; yeniden eşleşin</string>
+    <string name="err_too_many">Çok fazla deneme yapıldı. 10 dakika bekleyip yeniden deneyin.</string>
+    <string name="err_corrupted">Bir dosya bozuk ulaştığı için gönderim durduruldu. Yeniden deneyin.</string>
+    <string name="err_file_unreadable">Dosya açılamadı; taşınmış ya da silinmiş olabilir</string>
+    <string name="err_file_changed">Dosya gönderilirken değişti. Yeniden deneyin.</string>
+    <string name="err_nothing_to_send">Gönderilecek bir şey yok</string>
+    <string name="err_timeout">Karşı cihaz zamanında yanıt vermedi</string>
+    <string name="err_connection_lost">Bağlantı koptu</string>
+    <string name="err_time_limit">Gönderim 6 saat sürdüğü için Android tarafından durduruldu</string>
+    <string name="err_unknown_detail">Bir sorun oluştu (%1$s)</string>
 </resources>

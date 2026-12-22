@@ -118,6 +118,11 @@ pub fn is_file_desc_valid(f: &FileDesc) -> bool {
         && f.mime.chars().count() <= MAX_MIME_CHARS
 }
 
+/// Bildirilen toplam boyut. Değerler ağdan gelir; toplam taşarsa en büyük değerde kalır.
+pub fn total_size(files: &[FileDesc]) -> u64 {
+    files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size))
+}
+
 /// UDP yayın duyurusu. `reply` true ise karşılıklı duyuru zinciri oluşmaz.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -29,6 +29,11 @@ Authorization: Bearer <secret>
 
 Geçersiz ya da eksikse yanıt `401 {"error":"unauthorized"}`. Sır karşılaştırması sabit zamanlıdır.
 
+Bir istemci eşleşmiş cihazdan `401` alırsa ya da sertifika kaydedilen parmak iziyle uyuşmazsa,
+karşı taraf eşleşmeyi kaybetmiştir: cihaz "Eşleşmiş" yerine "yeniden eşleşme gerekli" olarak
+gösterilir. Uygulamalar bunu yetkili `GET /v1/health`
+isteğiyle gönderimden önce de denetler (`/v1/info` herkese açıktır, sırrın geçerliliğini göstermez).
+
 ## 3. Uç noktalar
 
 | Yöntem ve yol | Yetki | İstek gövdesi | Yanıt |
@@ -43,16 +48,21 @@ Geçersiz ya da eksikse yanıt `401 {"error":"unauthorized"}`. Sır karşılaşt
 | `POST /v1/transfer/{transferId}/done` | Bearer | — | `200 {"ok":true}` |
 | `POST /v1/transfer/{transferId}/cancel` | Bearer | — | `200 {"ok":true}` |
 | `POST /v1/clipboard` | Bearer | `{"text":"..."}` (en fazla 100 000 karakter) | `200 {"ok":true}` |
+| `POST /v1/unpair` | Bearer | — | `200 {"ok":true}`; alan taraf gönderenin eşleşme kaydını siler |
 
 Hata yanıtları: `{"error":"<makine adı>", "message":"<insan okur, isteğe bağlı>"}`.
+
+`/v1/unpair` 0.3.0 ile eklendi. Eski sürümler `404` döner; gönderen bunu ve ağ hatalarını yok sayar
+(kendi kaydını yine siler).
 
 **Gövde sınırları:** kimlik doğrulamasız uç noktalarda (`info`, `pair/*`) JSON gövdesi en fazla
 1 MiB; aşan istek gövde belleğe alınmadan `413` ile reddedilir. Dosya `PUT` gövdesi akış halinde
 işlenir ve `Content-Length` **prepare'da bildirilen `size` ile aynı olmak zorundadır**; değilse `400`.
 
-**Sınırlar:** aynı IP 10 dakikada en fazla 3 kez `pair/start` gönderebilir; art arda 6 hatalı PIN
+**Sınırlar:** aynı IP 10 dakikada en fazla 6 kez `pair/start` gönderebilir; art arda 6 hatalı PIN
 denemesinden sonra eşleşme 10 dakika kapatılır (`429`). En fazla 3 bekleyen PIN ve 3 bekleyen
-doğrulama olabilir; ikisi de 2 dakika geçerlidir.
+doğrulama olabilir; ikisi de 2 dakika geçerlidir. Aynı cihazın yeni
+`pair/start` isteği o cihazın bekleyen PIN'inin yerine geçer.
 
 ## 4. Türler
 
@@ -101,28 +111,32 @@ biri iki ekranda aynı kodu gösteremez.
    I, bu adımdan sonra bağlantıyı `certFpA`'ya sabitler.
 4. I, `shared = ECDH(anahtarI, pubA)` hesaplar ve iki taraf da şu kodu hesaplar:
    `code = int_be(SHA-256("ekosistem-pair-code-v2" ‖ shared ‖ nonceI ‖ nonceA ‖ certFpI ‖ certFpA)[0..8]) mod 1 000 000`,
-   altı basamakla yazılır. I kodu ekranında gösterir, kullanıcı onaylayınca `POST /v1/pair/verify`
-   gönderir (`commit`, `pubI`, `nonceI`).
+   altı basamakla yazılır. I kodu ekranında gösterir ve hemen `POST /v1/pair/verify` gönderir
+   (`commit`, `pubI`, `nonceI`); yanıtı en az 30 saniye bekler. Böylece iki ekran kodu aynı anda gösterir.
 5. A, önce `SHA-256(pubI ‖ nonceI) == commit` denetler (taahhüt; saldırgan karşı tarafın
    anahtarını gördükten sonra kendi anahtarını "oturtamaz"), sonra `shared`'i ve kodu hesaplar,
-   **kendi ekranında gösterir ve kullanıcıya sorar** (20 saniye içinde yanıt yoksa reddedilir → `409`).
+   **kendi ekranında gösterir ve kullanıcıya sorar** (25 saniye içinde yanıt yoksa reddedilir → `409`).
 6. Kullanıcı onaylarsa iki taraf da Bearer sırrını aynı girdilerden türetir:
    `secret = hex(SHA-256("ekosistem-pair-secret-v2" ‖ shared ‖ nonceI ‖ nonceA ‖ certFpI ‖ certFpA
    ‖ u32le(len(idI)) ‖ idI ‖ u32le(len(idA)) ‖ idA))`.
-   A, I'ı eşleşmiş listesine kaydeder ve `200 {"ok":true}` döner; I da aynı kaydı yapar.
+   A, I'ı eşleşmiş listesine kaydeder ve `200 {"ok":true}` döner.
+7. I bu yanıttan sonra kendi kullanıcısına da "iki kod aynı mı?" diye sorar ve **yalnızca onaylanırsa**
+   kaydeder. Kullanıcı "hayır" derse ya da pencereyi kapatırsa I hiçbir şey kaydetmez ve yeni sırla
+   `POST /v1/unpair` göndererek A'daki kaydı da sildirir.
 
 Genel anahtarlar X9.62 sıkıştırılmamış biçimdedir (`04 ‖ x ‖ y`, 65 bayt); alan tarafın eğri
 üzerinde olduğunu doğrular. Parmak izleri küçük harf onaltılık olarak (64 ASCII bayt) kullanılır.
 
-Zaten eşleşmiş bir cihaz için yeniden eşleşme gerekmez. Eşleşme tek taraftan kaldırılırsa
-diğer taraftaki anahtar geçersiz olur ve yeniden eşleşmek gerekir.
+Zaten eşleşmiş bir cihaz için yeniden eşleşme gerekmez. Eşleşme bir taraftan kaldırılınca
+o taraf `POST /v1/unpair` ile diğerine haber verir. Haber ulaşmazsa (cihaz kapalı) diğer taraf bunu
+ilk yetkili istekte `401` ile anlar ve yeniden eşleşme önerir.
 
 ## 6. Aktarım akışı
 
 1. Gönderen `prepare` gönderir. Alan taraf dosya kayıtlarını doğrular (ad, mime, boyut) ve
    **diskte en az `toplam boyut + 200 MiB` boş alan** olduğunu denetler; yoksa `507`.
    Eşleşmiş cihazdan gelen aktarım için kullanıcıya sorulur (varsayılan; ayarlardan kapatılabilir);
-   reddedilirse ya da süre dolarsa `409`.
+   reddedilirse ya da 45 saniye içinde yanıt gelmezse `409`.
 2. Gönderen her dosya için ayrı `PUT` yapar. Alan taraf dosyayı `<ad>.ekosistem-part` olarak
    yazar (yarım dosya tarayıcıların `.part` dosyalarıyla karışmaz), SHA-256 hesaplar ve bitince
    `ad` olarak yeniden adlandırır. `Content-Length` bildirilen boyuttan farklıysa istek baştan

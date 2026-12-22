@@ -19,6 +19,10 @@ object Protocol {
     const val MAX_MIME_CHARS = 128
     const val MAX_DEVICE_NAME_CHARS = 32
 
+    /** Bildirilen boyutların toplamı; bozuk ya da kötü niyetli boyutlar taşarak küçük görünemez. */
+    fun totalSize(sizes: Iterable<Long>): Long =
+        sizes.fold(0L) { sum, n -> if (n > Long.MAX_VALUE - sum) Long.MAX_VALUE else sum + n }
+
     private val FILE_ID = Regex("^[A-Za-z0-9_-]{1,128}$")
     private val FINGERPRINT = Regex("^[0-9a-f]{64}$")
 
@@ -32,6 +36,11 @@ object Protocol {
         isFileId(id) && name.isNotBlank() &&
             name.codePointCount(0, name.length) <= MAX_FILE_NAME_CHARS &&
             mime.codePointCount(0, mime.length) <= MAX_MIME_CHARS
+
+    /** Alınan dosya listesi geçerli mi: boyutlar negatif olamaz, kimlikler yinelenemez. */
+    fun isFileListValid(files: List<FileInfo>): Boolean =
+        files.all { it.size >= 0 && isFileDescValid(it.id, it.name, it.mime) } &&
+            files.distinctBy { it.id }.size == files.size
 
     /** Cihaz adı: en fazla 32 Unicode karakter; fazlası kırpılır. */
     fun boundedName(name: String): String {
@@ -66,6 +75,13 @@ data class Peer(
         .put("alias", alias ?: JSONObject.NULL)
 
     companion object {
+        /**
+         * Takma ad yoksa dosyada JSON `null` durur; Android'in `optString`'i bunu "null" metni olarak
+         * döndürür. Önceki sürümler bu metni ad olarak geri yazmış olabilir, o da yok sayılır.
+         */
+        private fun readAlias(o: JSONObject): String? =
+            if (o.isNull("alias")) null else o.optString("alias", "").takeIf { it.isNotBlank() && it != "null" }
+
         fun fromJson(o: JSONObject): Peer? {
             val id = o.optString("id", "")
             val secret = o.optString("secret", "")
@@ -77,7 +93,7 @@ data class Peer(
                 fingerprint = o.optString("fingerprint", ""),
                 secret = secret,
                 pairedAt = o.optLong("pairedAt", 0L),
-                alias = o.optString("alias", "").takeIf { it.isNotEmpty() },
+                alias = readAlias(o),
             )
         }
     }

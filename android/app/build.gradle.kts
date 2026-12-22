@@ -22,8 +22,8 @@ android {
         applicationId = "com.caner.ekosistem"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     signingConfigs {
@@ -59,6 +59,8 @@ android {
         // JVM birim testlerinde Android çağrıları (ör. PDFBox'ın android.util.Log kullanımı) hata
         // yerine varsayılan değer döner; böylece saf Kotlin PDF üretimi bilgisayarda test edilir.
         unitTests.isReturnDefaultValues = true
+        // Ekran testleri (Robolectric) uygulamanın kaynaklarını ve manifestini kullanır.
+        unitTests.isIncludeAndroidResources = true
     }
 
     packaging {
@@ -126,10 +128,16 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    // Ekranları ve servisleri emülatörsüz, gerçek Android sınıflarıyla çalıştırır.
+    testImplementation("org.robolectric:robolectric:4.16.1")
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 }
 
 // Çapraz uyum denemeleri (InteropTest) bu özelliklerle açılır; bkz. InteropTest.kt
 tasks.withType<Test>().configureEach {
+    // Robolectric'in kullandığı Conscrypt (Android'in TLS kitaplığı) InetAddress'in içine erişir.
+    jvmArgs("--add-opens=java.base/java.net=ALL-UNNAMED")
     systemProperty("eks.interop", System.getProperty("eks.interop") ?: "")
     systemProperty("eks.rustExe", System.getProperty("eks.rustExe") ?: "")
     systemProperty("eks.dir", System.getProperty("eks.dir") ?: "")

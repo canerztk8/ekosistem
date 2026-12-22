@@ -59,6 +59,8 @@ impl Identity {
         let ((cert_der, key_der), regenerated) = match existing {
             Some(pair) => (pair, false),
             None => {
+                // İlk açılışta dosya yoktur; bu "yenilendi" sayılmaz, uyarı gösterilmez.
+                let had_files = cert_path.exists() || key_path.exists();
                 // Bozuk dosyalar silinmez; kenara alınır (tanılama için).
                 let stamp = crate::util::now_millis();
                 for path in [&cert_path, &key_path] {
@@ -72,7 +74,7 @@ impl Identity {
                 let k = key_pair.serialize_der();
                 crate::util::write_atomic(&cert_path, &c)?;
                 crate::util::write_atomic(&key_path, &k)?;
-                ((c, k), true)
+                ((c, k), had_files)
             }
         };
         let fingerprint = sha256_hex(&cert_der);
@@ -135,5 +137,18 @@ mod tests {
         assert_eq!(a.fingerprint.len(), 64);
         assert!(!a.cert_der.is_empty());
         a.tls_server_config().unwrap();
+    }
+
+    #[test]
+    fn only_a_damaged_certificate_counts_as_regenerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Identity::load_or_create(dir.path(), "PC").unwrap();
+        assert!(!first.regenerated, "ilk kurulumda uyarı gösterilmemeli");
+        assert!(!Identity::load_or_create(dir.path(), "PC").unwrap().regenerated);
+        fs::write(dir.path().join("cert.der"), b"bozuk").unwrap();
+        let renewed = Identity::load_or_create(dir.path(), "PC").unwrap();
+        assert!(renewed.regenerated);
+        assert_eq!(renewed.id, first.id);
+        assert_ne!(renewed.fingerprint, first.fingerprint);
     }
 }

@@ -11,13 +11,16 @@ import java.net.BindException
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Protokol hata yanıtı: `{"error": kod, "message": açıklama}`. */
 class ApiError(val status: Int, val code: String, message: String) : IOException(message)
 
 /**
  * Telefonun alıcı tarafı: docs/PROTOCOL.md uç noktalarını sunar (HTTPS, NanoHTTPD).
- * Yalnızca uygulama ekranı açıkken çalışır; arka plan servisi yoktur.
+ * Uygulama ekranı açıkken ya da "Arka planda al" açıkken çalışır.
  */
 class ReceiveServer private constructor(
     private val identity: Identity,
@@ -38,6 +41,12 @@ class ReceiveServer private constructor(
         fun onPairVerify(peerName: String, code: String): Boolean = false
 
         fun onPaired(peer: Peer) {}
+
+        /** Karşı cihaz eşleşmeyi kaldırdı; kayıt burada da silindi. */
+        fun onUnpaired(peer: Peer) {}
+
+        /** Eşleşmiş cihaz geçerli sırrıyla bağlandı: bizi hâlâ tanıyor demektir. */
+        fun onAuthenticated(peer: Peer) {}
         fun onReceived(peerName: String, files: List<ReceivedFile>) {}
         fun onClipboard(peerName: String, text: String) {}
         fun onProgress(peerName: String, fileName: String, received: Long, size: Long) {}
@@ -65,11 +74,24 @@ class ReceiveServer private constructor(
         fun delete()
         /** Açmak için kullanılabilecek konum (content:// ya da dosya yolu). */
         fun location(): String = ""
+
+        /** Dosyanın kaydedildiği tür; bildirilenden farklı olabilir. Null: bildirilen tür. */
+        val storedMime: String? get() = null
     }
 
     data class ReceivedFile(val name: String, val location: String, val size: Long, val mime: String)
 
-    class Transfer(val peer: Peer, val files: List<FileInfo>, val createdAt: Long) {
+    class Transfer(val peer: Peer, val files: List<FileInfo>) {
+        /** Son dosyanın başladığı ya da bittiği an. */
+        @Volatile
+        var lastActivity: Long = System.currentTimeMillis()
+
+        /** Şu anda yazılan dosya sayısı; büyük bir dosya sürerken aktarım bayat sayılmaz. */
+        val active = AtomicInteger()
+
+        /** Gönderen iptal etti; o anda yazılan dosya da saklanmaz. */
+        @Volatile
+        var cancelled = false
         val received = ConcurrentHashMap<String, ReceivedFile>()
         val sinks = ConcurrentHashMap<String, Sink>()
     }
@@ -94,18 +116,68 @@ class ReceiveServer private constructor(
     private var failedPins = 0
     private var failedPinsSince = 0L
 
+    /** Göndereni kaybolmuş aktarımları ve süresi dolmuş kayıtları temizler. */
+    private val janitor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "ekosistem-janitor").apply { isDaemon = true }
+    }
+
+    /**
+     * İstek gövdesi. Yanıt gövde okunmadan verilirse (ör. yetkisiz istek) kalan baytlar aynı bağlantıdaki
+     * sonraki isteğin başlangıcı sanılır; bu yüzden kalan kısım okunup atılır ya da bağlantı kapatılır.
+     */
+    private class Body(session: IHTTPSession) {
+        private val input = session.inputStream
+
+        /** `Content-Length`; başlık yoksa ya da bozuksa -1. */
+        val declared: Long = session.headers["content-length"]?.trim()?.toLongOrNull()?.takeIf { it >= 0 } ?: -1L
+        private val closes = session.headers["connection"].equals("close", ignoreCase = true)
+        private val unsized = declared < 0 && (session.headers.containsKey("transfer-encoding") || closes)
+        private var consumed = 0L
+
+        /** Boyutu bilinmeyen gövde yalnızca bağlantı istekle birlikte kapanacaksa okunabilir. */
+        val readable: Boolean get() = declared >= 0 || closes
+
+        fun read(buf: ByteArray, off: Int, len: Int): Int =
+            input.read(buf, off, len).also { if (it > 0) consumed += it }
+
+        /** Bağlantı sonraki istek için temiz mi; küçük kalanlar okunup atılır. */
+        fun finish(): Boolean {
+            if (declared < 0) return !unsized
+            if (declared - consumed > MAX_DRAIN_BYTES) return false
+            val buf = ByteArray(8 * 1024)
+            return try {
+                while (consumed < declared) {
+                    if (read(buf, 0, minOf(buf.size.toLong(), declared - consumed).toInt()) < 0) return false
+                }
+                true
+            } catch (e: IOException) {
+                false
+            }
+        }
+    }
+
     override fun serve(session: IHTTPSession): Response {
         val path = session.uri.substringBefore('?').trimEnd('/')
-        return try {
-            dispatch(session, path)
+        val body = Body(session)
+        val response = try {
+            dispatch(session, path, body)
         } catch (e: ApiError) {
             error(e.status, e.code, e.message ?: "")
         } catch (e: Exception) {
             error(500, "internal", e.message ?: e.javaClass.simpleName)
         }
+        if (!body.finish()) response.closeConnection(true)
+        return response
     }
 
-    private fun dispatch(session: IHTTPSession, path: String): Response {
+    /** Kapanırken tamamlanan dosyalar yine bildirilir; dosyalar diskte duruyor. */
+    override fun stop() {
+        janitor.shutdownNow()
+        super.stop()
+        transfers.keys.toList().forEach { id -> transfers.remove(id)?.let(::reportReceived) }
+    }
+
+    private fun dispatch(session: IHTTPSession, path: String, body: Body): Response {
         val m = session.method
         return when {
             path == "/v1/info" && m == Method.GET -> {
@@ -113,12 +185,13 @@ class ReceiveServer private constructor(
                 val paired = peerId != null && peers.get(peerId) != null
                 json(200, infoJson(paired))
             }
-            path == "/v1/pair/start" && m == Method.POST -> pairStart(session, readJson(session))
-            path == "/v1/pair" && m == Method.POST -> pair(readJson(session))
-            path == "/v1/pair/verify" && m == Method.POST -> pairVerify(readJson(session))
+            path == "/v1/pair/start" && m == Method.POST -> pairStart(session, readJson(body))
+            path == "/v1/pair" && m == Method.POST -> pair(readJson(body))
+            path == "/v1/pair/verify" && m == Method.POST -> pairVerify(readJson(body))
             else -> {
                 val peer = authenticate(session) ?: throw ApiError(401, "unauthorized", "not a paired device")
-                authorized(session, path, peer)
+                hooks.onAuthenticated(peer)
+                authorized(m, path, peer, body)
             }
         }
     }
@@ -130,13 +203,13 @@ class ReceiveServer private constructor(
         .put("version", Protocol.VERSION)
         .put("paired", paired)
 
-    private fun authorized(session: IHTTPSession, path: String, peer: Peer): Response {
-        val m = session.method
+    private fun authorized(m: Method, path: String, peer: Peer, body: Body): Response {
         if (path == "/v1/health" && m == Method.GET) return json(200, JSONObject().put("ok", true))
-        if (path == "/v1/transfer/prepare" && m == Method.POST) return prepare(peer, readJson(session))
-        if (path == "/v1/clipboard" && m == Method.POST) return clipboard(peer, readJson(session))
+        if (path == "/v1/transfer/prepare" && m == Method.POST) return prepare(peer, readJson(body))
+        if (path == "/v1/clipboard" && m == Method.POST) return clipboard(peer, readJson(body))
+        if (path == "/v1/unpair" && m == Method.POST) return unpair(peer)
         val files = TRANSFER_FILES.matchEntire(path)
-        if (files != null && m == Method.PUT) return putFile(peer, files.groupValues[1], files.groupValues[2], session)
+        if (files != null && m == Method.PUT) return putFile(peer, files.groupValues[1], files.groupValues[2], body)
         val done = TRANSFER_DONE.matchEntire(path)
         if (done != null && m == Method.POST) return done(peer, done.groupValues[1])
         val cancel = TRANSFER_CANCEL.matchEntire(path)
@@ -155,8 +228,11 @@ class ReceiveServer private constructor(
         if (!allowPairStart(session.remoteIpAddress ?: "")) throw ApiError(429, "tooManyRequests", "")
         val pin = synchronized(pending) {
             pending.entries.removeAll { it.value.expiresAt < now() }
+            // Aynı cihazın yeni isteği eskisinin yerine geçer; ekranda yalnız son kod görünür.
+            pending.entries.removeAll { it.value.peerId == id }
             if (pending.size >= MAX_PENDING_PAIRS) throw ApiError(429, "tooManyRequests", "")
-            val p = Util.newPin()
+            var p = Util.newPin()
+            while (p in pending) p = Util.newPin()
             pending[p] = PendingPair(p, id, name, platform, now() + PIN_TTL_MS)
             p
         }
@@ -209,7 +285,7 @@ class ReceiveServer private constructor(
         }
         val ephemeral = Pairing.Ephemeral()
         synchronized(verify) {
-            verify.entries.removeAll { it.value.expiresAt < now() }
+            verify.entries.removeAll { it.value.expiresAt < now() || it.value.peerId == id }
             if (verify.size >= MAX_PENDING_PAIRS) throw ApiError(429, "tooManyRequests", "")
             verify[commit] = PendingVerify(id, name, platform, initiatorFp, ephemeral, now() + VERIFY_TTL_MS)
         }
@@ -257,7 +333,7 @@ class ReceiveServer private constructor(
         val secret = Pairing.secret(
             shared, nonce, entry.ephemeral.nonce, entry.initiatorFp, identity.fingerprint, entry.peerId, identity.id,
         )
-        val peer = Peer(
+        val fresh = Peer(
             id = entry.peerId,
             name = entry.peerName,
             platform = entry.platform,
@@ -265,8 +341,7 @@ class ReceiveServer private constructor(
             secret = secret,
             pairedAt = now(),
         )
-        peers.add(peer)
-        hooks.onPaired(peer)
+        hooks.onPaired(peers.add(fresh))
         return json(200, JSONObject().put("ok", true))
     }
 
@@ -303,74 +378,75 @@ class ReceiveServer private constructor(
         }
         val files = (0 until arr.length()).map { i ->
             val f = FileInfo.fromJson(arr.optJSONObject(i) ?: throw ApiError(400, "badRequest", "invalid file info"))
-            val name = Util.sanitizeFileName(f.name)
-            if (!Protocol.isFileDescValid(f.id, name, f.mime)) throw ApiError(400, "badRequest", "invalid file info")
-            f.copy(name = name)
+            f.copy(name = Util.sanitizeFileName(f.name))
         }
+        if (!Protocol.isFileListValid(files)) throw ApiError(400, "badRequest", "invalid file info")
         // Disk doluysa aktarıma başlanmaz: yarım kalan dosya ve boşuna harcanan trafik engellenir.
-        val required = files.sumOf { it.size } + MIN_FREE_BYTES
+        val required = Protocol.totalSize(files.map { it.size } + MIN_FREE_BYTES)
         val free = sinks.freeBytes()
         if (free != null && free < required) throw ApiError(507, "insufficientStorage", "")
         purgeStale()
         val id = UUID.randomUUID().toString().replace("-", "")
-        transfers[id] = Transfer(peer, files, now())
+        transfers[id] = Transfer(peer, files)
         return json(200, JSONObject().put("transferId", id).put("accepted", true))
     }
 
-    private fun putFile(peer: Peer, tid: String, fid: String, session: IHTTPSession): Response {
-        val t = transfers[tid] ?: throw ApiError(404, "notFound", "no such transfer")
+    private fun putFile(peer: Peer, tid: String, fid: String, body: Body): Response {
+        // Aktarımı yalnız sahibi olan cihaz kullanabilir.
+        val t = transfers[tid]?.takeIf { it.peer.id == peer.id } ?: throw ApiError(404, "notFound", "no such transfer")
         val desc = t.files.firstOrNull { it.id == fid } ?: throw ApiError(404, "notFound", "no such file")
-        val declared = session.headers["content-length"]?.trim()?.toLongOrNull() ?: -1L
-        if (declared < 0 && !session.headers["connection"].equals("close", ignoreCase = true)) {
-            // Boyutu bilinmeyen gövde keep-alive bağlantıda güvenle okunamaz.
-            throw ApiError(411, "lengthRequired", "content-length required")
-        }
+        // Boyutu bilinmeyen gövde keep-alive bağlantıda güvenle okunamaz.
+        if (!body.readable) throw ApiError(411, "lengthRequired", "content-length required")
         // Bildirilenden büyük gövde reddedilir: eşleşmiş cihaz bile diski dolduramaz.
-        if (declared >= 0 && declared != desc.size) {
+        if (body.declared >= 0 && body.declared != desc.size) {
             throw ApiError(400, "badRequest", "content-length does not match the announced size")
         }
-        // Aynı dosya yeniden gönderiliyorsa (özet uyuşmazlığı) önceki kopyayı kaldır.
-        t.sinks.remove(fid)?.let { prev ->
-            t.received.remove(fid)
-            prev.delete()
-        }
-        val sink = try {
-            sinks.create(desc.name, desc.mime, desc.size)
-        } catch (e: Exception) {
-            throw ApiError(500, "internal", "could not create the file: ${e.message}")
-        }
+        t.active.incrementAndGet()
         try {
-            val sha = copy(session.inputStream, if (declared >= 0) declared else desc.size, sink) { done -> hooks.onProgress(peer.name, desc.name, done, desc.size) }
-            // Aktarım dosya gelirken iptal edilmiş ya da zaman aşımına uğramışsa dosya saklanmaz.
-            if (transfers[tid] !== t) {
-                sink.delete()
-                throw ApiError(404, "notFound", "no such transfer")
+            // Aynı dosya yeniden gönderiliyorsa (özet uyuşmazlığı) önceki kopyayı kaldır.
+            t.sinks.remove(fid)?.let { prev ->
+                t.received.remove(fid)
+                prev.delete()
             }
-            sink.commit()
-            t.received[fid] = ReceivedFile(desc.name, sink.location(), sink.written, desc.mime)
-            t.sinks[fid] = sink
-            return json(200, JSONObject().put("sha256", sha))
-        } catch (e: Exception) {
-            sink.delete()
-            hooks.onFailed(peer.name, desc.name)
-            throw ApiError(500, "internal", "could not receive the file: ${e.message}")
+            val sink = try {
+                sinks.create(desc.name, desc.mime, desc.size)
+            } catch (e: Exception) {
+                throw ApiError(500, "internal", "could not create the file: ${e.message}")
+            }
+            try {
+                val sha = copy(body, desc.size, sink) { done ->
+                    // Aktarım dosya gelirken iptal edildiyse kalanı beklemeden bırakılır.
+                    if (t.cancelled) throw ApiError(404, "notFound", "no such transfer")
+                    hooks.onProgress(peer.displayName, desc.name, done, desc.size)
+                }
+                sink.commit()
+                t.sinks[fid] = sink
+                if (t.cancelled) throw ApiError(404, "notFound", "no such transfer")
+                t.received[fid] = ReceivedFile(desc.name, sink.location(), sink.written, sink.storedMime ?: desc.mime)
+                return json(200, JSONObject().put("sha256", sha))
+            } catch (e: Exception) {
+                sink.delete()
+                hooks.onFailed(peer.displayName, desc.name)
+                throw e as? ApiError ?: ApiError(500, "internal", "could not receive the file: ${e.message}")
+            }
+        } finally {
+            t.lastActivity = now()
+            t.active.decrementAndGet()
         }
     }
 
     /**
      * Gövdeyi akış halinde dosyaya yazar. Keep-alive bağlantıda akış kendiliğinden kapanmaz;
-     * bu yüzden `Content-Length` belirtilmişse tam o kadar bayt okunur.
+     * bu yüzden tam olarak bildirilen boyut kadar bayt okunur.
      */
-    private fun copy(input: InputStream, declared: Long, sink: Sink, onProgress: (Long) -> Unit): String {
+    private fun copy(body: Body, size: Long, sink: Sink, onProgress: (Long) -> Unit): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val out = sink.stream
         val buf = ByteArray(256 * 1024)
         var total = 0L
         var lastReport = 0L
-        while (true) {
-            if (declared >= 0 && total >= declared) break
-            val want = if (declared >= 0) minOf(buf.size.toLong(), declared - total).toInt() else buf.size
-            val n = input.read(buf, 0, want)
+        while (total < size) {
+            val n = body.read(buf, 0, minOf(buf.size.toLong(), size - total).toInt())
             if (n < 0) break
             if (n == 0) continue
             out.write(buf, 0, n)
@@ -383,55 +459,79 @@ class ReceiveServer private constructor(
         }
         out.flush()
         sink.written = total
-        if (declared >= 0 && total != declared) throw IOException("size mismatch ($total / $declared)")
+        if (total != size) throw IOException("size mismatch ($total / $size)")
         onProgress(total)
         return Util.hex(digest.digest())
     }
 
+    private fun takeTransfer(peer: Peer, tid: String): Transfer {
+        val t = transfers[tid]?.takeIf { it.peer.id == peer.id && transfers.remove(tid, it) }
+        return t ?: throw ApiError(404, "notFound", "no such transfer")
+    }
+
     private fun done(peer: Peer, tid: String): Response {
-        val t = transfers.remove(tid) ?: throw ApiError(404, "notFound", "no such transfer")
-        val files = t.files.mapNotNull { f -> t.received[f.id] }
-        // Ağ hatasında gönderen "done" ile kapanır; hiçbir dosya tamamlanmadıysa bildirim gösterilmez.
-        if (files.isNotEmpty()) hooks.onReceived(peer.name, files)
+        reportReceived(takeTransfer(peer, tid))
         return json(200, JSONObject().put("ok", true))
+    }
+
+    /** Aktarımda tamamlanan dosyaları bildirir; hiçbiri tamamlanmadıysa sessiz kalır. */
+    private fun reportReceived(t: Transfer) {
+        val files = t.files.mapNotNull { f -> t.received[f.id] }
+        if (files.isNotEmpty()) hooks.onReceived(t.peer.displayName, files)
     }
 
     private fun cancel(peer: Peer, tid: String): Response {
-        val t = transfers.remove(tid) ?: throw ApiError(404, "notFound", "no such transfer")
-        discard(peer, t)
+        discard(takeTransfer(peer, tid))
         return json(200, JSONObject().put("ok", true))
     }
 
-    /** Aktarımın henüz tamamlanmamış dosyalarını siler ve arayüze bildirir. */
-    private fun discard(peer: Peer, t: Transfer) {
+    /** İptal edilen aktarımın dosyalarını siler ve arayüze bildirir. */
+    private fun discard(t: Transfer) {
+        t.cancelled = true
         t.sinks.values.forEach { runCatching { it.delete() } }
-        t.files.filter { !t.received.containsKey(it.id) }.forEach { hooks.onFailed(peer.name, it.name) }
+        t.files.forEach { hooks.onFailed(t.peer.displayName, it.name) }
     }
 
+    /**
+     * Uzun süre hiç dosya gelmeyen aktarımları kapatır. Tamamlanan dosyalar saklanır ve kullanıcıya
+     * bildirilir: gönderen kaybolmuş olsa da dosyalar telefona inmiştir.
+     */
     private fun purgeStale() {
-        val cutoff = now() - STALE_TRANSFER_MS
-        transfers.entries.filter { it.value.createdAt < cutoff }.forEach { e ->
-            if (transfers.remove(e.key, e.value)) discard(e.value.peer, e.value)
+        val cutoff = now() - TRANSFER_IDLE_MS
+        transfers.entries.filter { it.value.active.get() == 0 && it.value.lastActivity < cutoff }.forEach { e ->
+            if (transfers.remove(e.key, e.value)) reportReceived(e.value)
         }
+        synchronized(pending) { pending.entries.removeAll { it.value.expiresAt < now() } }
+        synchronized(verify) { verify.entries.removeAll { it.value.expiresAt < now() } }
+        pairStarts.entries.removeAll { (_, starts) ->
+            synchronized(starts) { starts.none { it >= now() - PAIR_START_WINDOW_MS } }
+        }
+    }
+
+    /** Karşı cihaz eşleşmeyi kaldırdı. Yoksa telefon "Eşleşmiş" gösterir ama her gönderim reddedilir. */
+    private fun unpair(peer: Peer): Response {
+        peers.remove(peer.id)
+        hooks.onUnpaired(peer)
+        return json(200, JSONObject().put("ok", true))
     }
 
     private fun clipboard(peer: Peer, req: JSONObject): Response {
         val text = req.optString("text")
-        if (text.codePointCount(0, text.length) > 100_000) throw ApiError(400, "badRequest", "text is too long")
-        hooks.onClipboard(peer.name, text)
+        if (text.codePointCount(0, text.length) > Protocol.MAX_TEXT_CHARS) throw ApiError(400, "badRequest", "text is too long")
+        hooks.onClipboard(peer.displayName, text)
         return json(200, JSONObject().put("ok", true))
     }
 
     // ---- yardımcılar ----
 
-    private fun readJson(session: IHTTPSession): JSONObject {
-        val length = session.headers["content-length"]?.trim()?.toIntOrNull()
-            ?: throw ApiError(400, "badRequest", "missing content-length")
-        if (length < 0 || length > MAX_BODY_BYTES) throw ApiError(400, "badRequest", "body too large")
+    private fun readJson(body: Body): JSONObject {
+        if (body.declared < 0) throw ApiError(400, "badRequest", "missing content-length")
+        if (body.declared > MAX_BODY_BYTES) throw ApiError(400, "badRequest", "body too large")
+        val length = body.declared.toInt()
         val bytes = ByteArray(length)
         var off = 0
         while (off < length) {
-            val n = session.inputStream.read(bytes, off, length - off)
+            val n = body.read(bytes, off, length - off)
             if (n < 0) break
             off += n
         }
@@ -449,7 +549,11 @@ class ReceiveServer private constructor(
     private fun error(status: Int, code: String, message: String): Response =
         json(status, JSONObject().put("error", code).put("message", message))
 
-    private fun status(code: Int): Response.Status = Response.Status.lookup(code)
+    /** NanoHTTPD 507 gibi bazı kodları tanımaz (`lookup` null döner); onlar için durum satırı elle verilir. */
+    private fun status(code: Int): Response.IStatus = Response.Status.lookup(code) ?: object : Response.IStatus {
+        override fun getRequestStatus() = code
+        override fun getDescription() = "$code Error"
+    }
 
     /** Devam eden aktarım sayısı (tanılama için). */
     fun activeTransfers(): Int = transfers.size
@@ -460,12 +564,16 @@ class ReceiveServer private constructor(
         const val PIN_TTL_MS = 120_000L
         /** Doğrulama kodunun girilmesi için verilen süre. */
         const val VERIFY_TTL_MS = 120_000L
-        const val STALE_TRANSFER_MS = 3_600_000L
+        /** Bu süre hiç dosya gelmeyen aktarım kapatılır. */
+        const val TRANSFER_IDLE_MS = 15 * 60_000L
+        private const val JANITOR_PERIOD_SEC = 60L
+        /** Okunmadan yanıtlanan gövdenin bu kadarı okunup atılır; fazlası için bağlantı kapatılır. */
+        private const val MAX_DRAIN_BYTES = 1L shl 20
         const val MAX_PENDING_PAIRS = 3
         /** Ardışık hatalı PIN sayısı; aşılırsa 10 dakika eşleşme kapatılır. */
         const val MAX_FAILED_PINS = 5
         /** Bir IP 10 dakikada en fazla bu kadar eşleşme başlatabilir. */
-        const val MAX_PAIR_STARTS_PER_IP = 3
+        const val MAX_PAIR_STARTS_PER_IP = 6
         const val PAIR_START_WINDOW_MS = 600_000L
         /** Aktarım başlangıcında diskte en az bu kadar boş alan kalmalıdır. */
         const val MIN_FREE_BYTES = 200L * 1024 * 1024
@@ -501,10 +609,17 @@ class ReceiveServer private constructor(
         private fun create(identity: Identity, peers: PeerStore, sinks: SinkFactory, hooks: Hooks, port: Int): ReceiveServer {
             val server = ReceiveServer(identity, peers, sinks, hooks, port)
             server.makeSecure(identity.serverContext().serverSocketFactory, null)
-            server.start(SOCKET_TIMEOUT_MS, false)
+            server.start(SOCKET_TIMEOUT_MS, true)
+            server.janitor.scheduleWithFixedDelay(
+                { runCatching { server.purgeStale() } },
+                JANITOR_PERIOD_SEC,
+                JANITOR_PERIOD_SEC,
+                TimeUnit.SECONDS,
+            )
             return server
         }
 
-        private const val SOCKET_TIMEOUT_MS = 60_000
+        /** Bu süre hiç veri gelmeyen bağlantı kapanır; yarım kalan dosya bu sırada silinir. */
+        const val SOCKET_TIMEOUT_MS = 60_000
     }
 }

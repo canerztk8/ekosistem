@@ -30,7 +30,7 @@ import javax.net.ssl.SSLContext
  */
 class Identity(
     val id: String,
-    val name: String,
+    @Volatile var name: String,
     val cert: X509Certificate,
     val key: PrivateKey,
     /**

@@ -20,15 +20,21 @@ class PeerStore private constructor(private val file: File, initial: List<Peer>)
         items.firstOrNull { MessageDigest.isEqual(it.secret.toByteArray(), given) }
     }
 
-    fun add(peer: Peer) = synchronized(lock) {
+    /** Kaydeder; yeniden eşleşen cihazda kullanıcının verdiği ad korunur. Saklanan kaydı döndürür. */
+    fun add(peer: Peer): Peer = synchronized(lock) {
+        val stored = if (peer.alias == null) peer.copy(alias = items.firstOrNull { it.id == peer.id }?.alias) else peer
         items.removeAll { it.id == peer.id || it.secret == peer.secret }
-        items.add(peer)
+        items.add(stored)
         persistLocked()
+        stored
     }
 
-    fun remove(id: String) = synchronized(lock) {
-        items.removeAll { it.id == id }
+    /** Kaydı siler ve silineni döndürür; yoksa null. */
+    fun remove(id: String): Peer? = synchronized(lock) {
+        val removed = items.firstOrNull { it.id == id } ?: return null
+        items.remove(removed)
         persistLocked()
+        removed
     }
 
     /** Cihaza kullanıcı adı verir; boş ad takma adı kaldırır. */

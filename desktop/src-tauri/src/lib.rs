@@ -4,9 +4,9 @@
 
 use ekosistem_core::client::OutgoingFile;
 use ekosistem_core::{
-    bind_listener, serve, CancelFlag, Cancelled, Client, Core, Device, Discovery,
-    DiscoveryEvent, FileDesc, Identity, Pairing, Peer, PeerStore, ReceivedFile, Settings,
-    UiHooks,
+    bind_listener, locate, locate_paired, pairing_lost, serve, CancelFlag, Cancelled, Client,
+    Core, Device, DeviceTable, Discovery, DiscoveryEvent, Endpoint, FileDesc, Identity, Located,
+    Pairing, Peer, PeerStore, ReceivedFile, Settings, UiHooks,
 };
 use futures_util::future::BoxFuture;
 use serde::Serialize;
@@ -24,18 +24,28 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::oneshot;
 
+mod band;
 mod i18n;
 mod windows;
 #[cfg(windows)]
 mod explorer;
 use i18n::{localize_error, tr};
-use windows::{show_band, show_main};
+use windows::{fit_band, next_band, show_band, show_main};
 
-/// Keşfedilen bir cihazın son bilinen durumu.
-#[derive(Clone, Debug)]
-pub struct DeviceEntry {
-    pub device: Device,
-    pub last_seen: Instant,
+/// Başlatılmış eşleşme: karşı cihazın adresi ve PIN girildikten sonra doğrulanacak anahtarlar.
+/// Adres baştan sabit tutulur; adımlar arasında yeniden arama yapılmaz.
+pub struct PairAttempt {
+    at: Endpoint,
+    step: PairStep,
+}
+
+enum PairStep {
+    /// Karşı cihaz PIN gösteriyor.
+    Pin,
+    /// PIN doğru; iki ekranda gösterilecek kod hesaplandı.
+    Verify(Pairing),
+    /// Karşı taraf onayladı; bu ekrandaki kullanıcının onayı bekleniyor.
+    Accepted(Peer),
 }
 
 pub struct AppState {
@@ -46,16 +56,20 @@ pub struct AppState {
     pub discovery: RwLock<Arc<Discovery>>,
     /// Seçici ekran açıkken duyurma açık olur; keşif yeniden başlarken korunur.
     pub announcing: AtomicBool,
-    pub devices: Mutex<HashMap<String, DeviceEntry>>,
+    /// Eşleşmiş cihazların hemen yoklanmasını ister (pencere açılınca).
+    pub monitor_wake: tokio::sync::Notify,
+    pub devices: Mutex<DeviceTable>,
     pub pending_accepts: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-    /// Doğrulama kodu gösterilmiş, kullanıcı onayı beklenen eşleşmeler (cihaz kimliğine göre).
-    pub pending_pairings: Mutex<HashMap<String, Pairing>>,
-    pub last_band: Mutex<Option<Value>>,
+    /// Bu bilgisayardan başlatılmış, tamamlanmamış eşleşmeler (cihaz kimliğine göre).
+    pub pending_pairings: Mutex<HashMap<String, PairAttempt>>,
+    pub band: Mutex<band::BandQueue>,
     pub pending_tab: Mutex<Option<String>>,
     pub shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     pub exiting: AtomicBool,
     /// Sürmekte olan gönderim; iptal düğmesi bu bayrağı kaldırır.
     pub current_send: Mutex<Option<CancelFlag>>,
+    /// Sürmekte olan gönderimin son ilerlemesi; pencere kapatılıp açılınca gösterge sürer.
+    pub send_view: Mutex<Option<Value>>,
     /// Ana pencere hazır olana dek bekletilen paylaşım dosyaları (sağ tık menüsü, "Gönder"
     /// kısayolu, komut satırı); pencere açılınca `take_initial_paths` ile alınır.
     pub pending_paths: Mutex<Vec<String>>,
@@ -68,6 +82,19 @@ impl AppState {
         self.discovery.read().unwrap().clone()
     }
 
+    /// Cihazın bağlanma adayları: keşfedilen adresler ve elle eklenenler.
+    fn candidates(&self, device_id: &str) -> Vec<Endpoint> {
+        let statics: Vec<Endpoint> = self
+            .core
+            .settings
+            .get()
+            .static_addresses
+            .iter()
+            .filter_map(|s| parse_addr(s))
+            .collect();
+        self.devices.lock().unwrap().candidates(device_id, &statics)
+    }
+
     pub fn language(&self) -> &'static str {
         self.core.settings.get().language()
     }
@@ -78,6 +105,41 @@ struct UiBridge {
     app: AppHandle,
 }
 
+/// Kullanıcıya sorulan bir soru. Yanıt gelmeden bırakılırsa (süre doldu, karşı taraf bağlantıyı
+/// kapattı) soru ekrandan da kaldırılır.
+struct Question {
+    app: AppHandle,
+    id: String,
+}
+
+impl Question {
+    /// Soruyu bandda gösterir ve yanıtı bekler; yanıt gelmezse çağıranın zaman aşımı işler.
+    async fn ask(app: &AppHandle, mut payload: Value) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let question = Self {
+            app: app.clone(),
+            id: uuid::Uuid::new_v4().simple().to_string(),
+        };
+        app.state::<AppState>()
+            .pending_accepts
+            .lock()
+            .unwrap()
+            .insert(question.id.clone(), tx);
+        payload["requestId"] = json!(question.id);
+        show_band(app, payload);
+        rx.await.unwrap_or(false)
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        let state = self.app.state::<AppState>();
+        state.pending_accepts.lock().unwrap().remove(&self.id);
+        let next = state.band.lock().unwrap().retract(&self.id);
+        next_band(&self.app, next);
+    }
+}
+
 impl UiHooks for UiBridge {
     fn on_pair_request(&self, peer_name: &str, pin: &str) {
         show_band(
@@ -86,55 +148,19 @@ impl UiHooks for UiBridge {
         );
     }
 
-    /// Eşleşme doğrulama kodu banda yazılır; kullanıcı Evet/Hayır ile yanıt verir. Sunucu
-    /// tarafı 20 saniyede vazgeçer; burada da cevap gelmezse bekleyen kayıt temizlenir.
+    /// Eşleşme doğrulama kodu banda yazılır; kullanıcı Evet/Hayır ile yanıt verir.
     fn confirm_pair<'a>(&'a self, peer_name: &'a str, code: &'a str) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            let state = self.app.state::<AppState>();
-            let request_id = uuid::Uuid::new_v4().simple().to_string();
-            state
-                .pending_accepts
-                .lock()
-                .unwrap()
-                .insert(request_id.clone(), tx);
-            show_band(
-                &self.app,
-                json!({ "mode": "pairVerify", "requestId": request_id, "peerName": peer_name, "code": code }),
-            );
-            let answered = tokio::time::timeout(Duration::from_secs(25), rx).await;
-            if answered.is_err() {
-                state.pending_accepts.lock().unwrap().remove(&request_id);
-            }
-            answered.ok().and_then(|r| r.ok()).unwrap_or(false)
-        })
+        let payload = json!({ "mode": "pairVerify", "peerName": peer_name, "code": code });
+        Box::pin(async move { Question::ask(&self.app, payload).await })
     }
 
     fn ask_accept<'a>(&'a self, peer_name: &'a str, files: &'a [FileDesc]) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            let request_id = uuid::Uuid::new_v4().simple().to_string();
-            self.app
-                .state::<AppState>()
-                .pending_accepts
-                .lock()
-                .unwrap()
-                .insert(request_id.clone(), tx);
-            let list: Vec<Value> = files
-                .iter()
-                .map(|f| json!({ "name": f.name, "size": f.size }))
-                .collect();
-            show_band(
-                &self.app,
-                json!({
-                    "mode": "accept",
-                    "requestId": request_id,
-                    "peerName": peer_name,
-                    "files": list,
-                }),
-            );
-            rx.await.unwrap_or(false)
-        })
+        let list: Vec<Value> = files
+            .iter()
+            .map(|f| json!({ "name": f.name, "size": f.size }))
+            .collect();
+        let payload = json!({ "mode": "accept", "peerName": peer_name, "files": list });
+        Box::pin(async move { Question::ask(&self.app, payload).await })
     }
 
     fn on_received(&self, peer_name: &str, files: &[ReceivedFile]) {
@@ -156,6 +182,14 @@ impl UiHooks for UiBridge {
     }
 
     fn on_paired(&self, _peer: &Peer) {
+        let _ = self.app.emit("devices-changed", ());
+    }
+
+    fn on_unpaired(&self, _peer: &Peer) {
+        let _ = self.app.emit("devices-changed", ());
+    }
+
+    fn on_peers_changed(&self) {
         let _ = self.app.emit("devices-changed", ());
     }
 
@@ -234,6 +268,8 @@ pub struct DeviceView {
     pub reported_name: String,
     pub platform: String,
     pub paired: bool,
+    /// Kayıt duruyor ama karşı cihaz eşleşmeyi artık tanımıyor.
+    pub needs_pairing: bool,
     pub online: bool,
     pub addr: Option<String>,
     pub port: Option<u16>,
@@ -253,8 +289,6 @@ struct SettingsView {
     version: &'static str,
     language: &'static str,
 }
-
-const ONLINE_WINDOW: Duration = Duration::from_secs(90);
 
 fn default_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Computer".to_string())
@@ -291,131 +325,131 @@ fn parse_addr(s: &str) -> Option<(IpAddr, u16)> {
     Some((ip.parse().ok()?, port.parse().ok()?))
 }
 
-/// Bağlantı için adresların tercih sırası: IPv4, sonra bağlantı yerel olmayan IPv6, en son
-/// `fe80::` (bölge kimliği istediği için çoğu zaman ulaşılamaz).
-fn addr_rank(a: &IpAddr) -> u8 {
-    match a {
-        IpAddr::V4(v4) if !v4.is_loopback() => 0,
-        IpAddr::V6(v6) if !v6.is_loopback() && !v6.is_unicast_link_local() => 1,
-        IpAddr::V6(_) => 2,
-        _ => 3,
-    }
-}
-
-/// Cihazın bağlanma adayları, en güvenilirinden başlayarak: önce güncel keşif kaydındaki
-/// adresler, sonra elle eklenen adresler. mDNS bir cihazı birden fazla adresle bildirebilir
-/// ve küme sırası rastgeledir; bu yüzden tek adres yerine sıralı liste döner.
-fn candidates(state: &AppState, device_id: &str) -> Vec<(IpAddr, u16)> {
-    let mut out: Vec<(IpAddr, u16)> = Vec::new();
-    if let Some(entry) = state.devices.lock().unwrap().get(device_id) {
-        if entry.last_seen.elapsed() < ONLINE_WINDOW {
-            let mut addrs = entry.device.addrs.clone();
-            addrs.sort_by_key(addr_rank);
-            out.extend(addrs.into_iter().map(|a| (a, entry.device.port)));
-        }
-    }
-    let statics = state.core.settings.get().static_addresses;
-    out.extend(statics.iter().filter_map(|s| parse_addr(s)));
-    out.dedup();
-    out
-}
-
-/// Adayları sırayla dener; kimliği eşleşen ve yanıt veren ilk adresi döndürür.
-async fn locate(state: &AppState, device_id: &str) -> Option<(IpAddr, u16)> {
+/// Eşleşmiş cihaza ulaşılabilen adresi bulur ve sonucu cihaz tablosuna işler. Karşı taraf
+/// eşleşmeyi tanımıyorsa cihaz "yeniden eşleş" olarak işaretlenir.
+async fn find_peer(app: &AppHandle, peer: &Peer) -> Located {
+    let state = app.state::<AppState>();
     let me = state.core.identity.id.clone();
-    let peer = state.core.peers.get(device_id);
-    for (ip, port) in candidates(state, device_id) {
-        let probe = match &peer {
-            // Eşleşmiş cihazın sertifikası da doğrulanır; değişmişse bu adres kullanılmaz.
-            Some(peer) => Client::pinned(peer, ip, port).ok(),
-            None => Client::unpinned(ip, port).ok(),
-        };
-        let Some(probe) = probe else { continue };
-        let answered = tokio::time::timeout(Duration::from_millis(2500), probe.info(&me))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|info| info.id == device_id)
-            .unwrap_or(false);
-        if answered {
-            return Some((ip, port));
+    let candidates = state.candidates(&peer.id);
+    let located = locate_paired(peer, &me, &candidates).await;
+    let changed = {
+        let mut devices = state.devices.lock().unwrap();
+        match located {
+            Located::Ready(at) => devices.reached(peer, at),
+            Located::NotFound => devices.unreachable(&peer.id),
+            Located::PairingLost(_) => false,
         }
+    };
+    match located {
+        Located::Ready(_) => state.core.set_needs_pairing(&peer.id, false),
+        Located::PairingLost(_) => state.core.set_needs_pairing(&peer.id, true),
+        Located::NotFound => {}
     }
-    None
+    if changed {
+        let _ = app.emit("devices-changed", ());
+    }
+    located
 }
 
-/// Arayüzde gösterilecek adres (aynı tercih sırasıyla).
-fn preferred_addr(addrs: &[IpAddr]) -> Option<IpAddr> {
-    addrs.iter().min_by_key(|a| addr_rank(a)).copied()
+/// Gönderim için cihaza bağlanan istemci ya da kullanıcıya gösterilecek hata.
+async fn connect(app: &AppHandle, peer: &Peer) -> Result<Client, String> {
+    let lang = app.state::<AppState>().language();
+    match find_peer(app, peer).await {
+        Located::Ready((ip, port)) => {
+            Client::pinned(peer, ip, port).map_err(|e| localize_error(lang, &e.to_string()))
+        }
+        Located::PairingLost(lost) => Err(localize_error(lang, &lost.to_string())),
+        Located::NotFound => Err(tr(
+            lang,
+            "Device not found. Make sure the app is open on the other device and both are on the same Wi-Fi.",
+            "Cihaz bulunamadı. Uygulamanın karşı cihazda açık ve iki cihazın aynı Wi-Fi'te olduğundan emin olun.",
+        )
+        .to_string()),
+    }
+}
+
+/// Ana pencere açıkken eşleşmiş cihazları düzenli yoklar: çevrimiçi durumu gerçeği gösterir ve
+/// karşı tarafta silinmiş bir eşleşme, kullanıcı göndermeyi denemeden önce fark edilir.
+fn spawn_monitor(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let state = app.state::<AppState>();
+            if state.announcing.load(Ordering::Relaxed) {
+                probe_static_addresses(&state).await;
+                let peers = state.core.peers.list();
+                futures_util::future::join_all(peers.iter().map(|p| find_peer(&app, p))).await;
+                // Duyurusu kesilen cihazlar da listeden düşsün.
+                let _ = app.emit("devices-changed", ());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(25)) => {}
+                _ = state.monitor_wake.notified() => {}
+            }
+        }
+    });
+}
+
+/// Elle eklenen adresleri yoklar; yanıt verenler cihaz tablosuna girer.
+async fn probe_static_addresses(state: &AppState) {
+    let me = state.core.identity.id.clone();
+    let statics = state.core.settings.get().static_addresses;
+    let probes = statics.iter().filter_map(|s| parse_addr(s)).map(|(ip, port)| {
+        let me = me.clone();
+        async move {
+            let client = Client::unpinned(ip, port).ok()?;
+            let info = tokio::time::timeout(Duration::from_millis(2500), client.info(&me))
+                .await
+                .ok()?
+                .ok()?;
+            Some(Device {
+                id: info.id,
+                name: info.name.chars().take(32).collect(),
+                platform: info.platform,
+                addrs: vec![ip],
+                port,
+                via_mdns: false,
+            })
+        }
+    });
+    let found = futures_util::future::join_all(probes).await;
+    let mut devices = state.devices.lock().unwrap();
+    for d in found.into_iter().flatten().filter(|d| d.id != me) {
+        devices.seen(&d);
+    }
 }
 
 fn device_view(state: &AppState, peer: &Peer) -> DeviceView {
-    let entry = state.devices.lock().unwrap().get(&peer.id).cloned();
-    let online = entry
-        .as_ref()
-        .map(|e| e.last_seen.elapsed() < ONLINE_WINDOW)
-        .unwrap_or(false);
+    let devices = state.devices.lock().unwrap();
+    let entry = devices.get(&peer.id);
+    let at = entry.and_then(|e| e.preferred());
     DeviceView {
         id: peer.id.clone(),
         name: peer.display_name().to_string(),
-        reported_name: peer.name.clone(),
+        reported_name: entry.map(|e| e.name.clone()).unwrap_or_else(|| peer.name.clone()),
         platform: peer.platform.clone(),
         paired: true,
-        online,
-        addr: entry
-            .as_ref()
-            .and_then(|e| preferred_addr(&e.device.addrs))
-            .map(|a| a.to_string()),
-        port: entry.as_ref().map(|e| e.device.port),
-        via_mdns: entry.as_ref().map(|e| e.device.via_mdns).unwrap_or(false),
-    }
-}
-
-fn view_of(_state: &AppState, device: &Device, paired: bool) -> DeviceView {
-    DeviceView {
-        id: device.id.clone(),
-        name: device.name.clone(),
-        reported_name: device.name.clone(),
-        platform: device.platform.clone(),
-        paired,
-        online: true,
-        addr: preferred_addr(&device.addrs).map(|a| a.to_string()),
-        port: Some(device.port),
-        via_mdns: device.via_mdns,
+        needs_pairing: state.core.needs_pairing(&peer.id),
+        online: entry.is_some_and(|e| e.is_online()),
+        addr: at.map(|(ip, _)| ip.to_string()),
+        port: at.map(|(_, port)| port),
+        via_mdns: entry.is_some_and(|e| e.via_mdns),
     }
 }
 
 /// Keşif olaylarını cihaz tablosuna işler ve arayüze haber verir.
 fn spawn_discovery_loop(app: AppHandle, mut rx: tokio::sync::mpsc::Receiver<DiscoveryEvent>) {
     tauri::async_runtime::spawn(async move {
-        let mut last_emit = Instant::now() - Duration::from_secs(10);
         while let Some(event) = rx.recv().await {
             let state = app.state::<AppState>();
-            match event {
-                DiscoveryEvent::Found(device) => {
-                    let known = {
-                        let devices = state.devices.lock().unwrap();
-                        devices
-                            .get(&device.id)
-                            .map(|e| e.device == device && e.last_seen.elapsed() < Duration::from_secs(3))
-                            .unwrap_or(false)
-                    };
-                    state.devices.lock().unwrap().insert(
-                        device.id.clone(),
-                        DeviceEntry {
-                            device,
-                            last_seen: Instant::now(),
-                        },
-                    );
-                    if !known && last_emit.elapsed() > Duration::from_millis(700) {
-                        last_emit = Instant::now();
-                        let _ = app.emit("devices-changed", ());
-                    }
+            let changed = {
+                let mut devices = state.devices.lock().unwrap();
+                match event {
+                    DiscoveryEvent::Found(device) => devices.seen(&device),
+                    DiscoveryEvent::Lost(id) => devices.lost(&id),
                 }
-                DiscoveryEvent::Lost(id) => {
-                    state.devices.lock().unwrap().remove(&id);
-                    let _ = app.emit("devices-changed", ());
-                }
+            };
+            if changed {
+                let _ = app.emit("devices-changed", ());
             }
         }
         log::debug!("keşif kanalı kapandı");
@@ -735,10 +769,11 @@ async fn rename_peer(
     Ok(device_view(&state, &peer))
 }
 
-/// Sürmekte olan gönderimi iptal eder; gönderim yoksa false döner.
+/// Sürmekte olan gönderimi iptal eder; gönderim yoksa false döner. Bayrak yerinde kalır:
+/// gönderim gerçekten bitene dek yenisi başlatılamaz.
 #[tauri::command]
 fn cancel_send(state: tauri::State<'_, AppState>) -> bool {
-    match state.current_send.lock().unwrap().take() {
+    match state.current_send.lock().unwrap().as_ref() {
         Some(flag) => {
             flag.cancel();
             true
@@ -747,79 +782,76 @@ fn cancel_send(state: tauri::State<'_, AppState>) -> bool {
     }
 }
 
+/// Sürmekte olan gönderim (varsa); yeniden açılan pencere göstergeyi buradan kurar.
+#[tauri::command]
+fn current_send(state: tauri::State<'_, AppState>) -> Option<Value> {
+    state.send_view.lock().unwrap().clone()
+}
+
 #[tauri::command]
 async fn list_devices(state: tauri::State<'_, AppState>) -> Result<Vec<DeviceView>, String> {
-    // Elle eklenen adresler de yoklanır; cevap verenler tabloya eklenir.
-    let statics = state.core.settings.get().static_addresses.clone();
-    let me = state.core.identity.id.clone();
-    let probes = statics.iter().map(|s| {
-        let me = me.clone();
-        async move {
-            let (ip, port) = parse_addr(s)?;
-            let client = Client::unpinned(ip, port).ok()?;
-            let info = tokio::time::timeout(Duration::from_millis(2000), client.info(&me))
-                .await
-                .ok()?
-                .ok()?;
-            Some(Device {
-                id: info.id,
-                name: info.name,
-                platform: info.platform,
-                addrs: vec![ip],
-                port,
-                via_mdns: false,
-            })
-        }
-    });
-    let found: Vec<Device> = futures_util::future::join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-    {
-        let mut devices = state.devices.lock().unwrap();
-        for d in found {
-            devices.insert(
-                d.id.clone(),
-                DeviceEntry {
-                    device: d,
-                    last_seen: Instant::now(),
-                },
-            );
-        }
-    }
-
     let peers = state.core.peers.list();
+    let others: Vec<DeviceView> = {
+        let devices = state.devices.lock().unwrap();
+        devices
+            .online()
+            .filter(|e| !peers.iter().any(|p| p.id == e.id))
+            .map(|e| DeviceView {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                reported_name: e.name.clone(),
+                platform: e.platform.clone(),
+                paired: false,
+                needs_pairing: false,
+                online: true,
+                addr: e.preferred().map(|(ip, _)| ip.to_string()),
+                port: e.preferred().map(|(_, port)| port),
+                via_mdns: e.via_mdns,
+            })
+            .collect()
+    };
     let mut views: Vec<DeviceView> = peers.iter().map(|p| device_view(&state, p)).collect();
-    let snapshot: Vec<DeviceEntry> = state.devices.lock().unwrap().values().cloned().collect();
-    for entry in snapshot {
-        if entry.last_seen.elapsed() > ONLINE_WINDOW {
-            continue;
-        }
-        if views.iter().any(|v| v.id == entry.device.id) {
-            continue;
-        }
-        views.push(view_of(&state, &entry.device, false));
-    }
-    views.sort_by(|a, b| b.online.cmp(&a.online).then(a.name.cmp(&b.name)));
+    views.extend(others);
+    views.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then(b.paired.cmp(&a.paired))
+            .then(a.name.cmp(&b.name))
+    });
     Ok(views)
 }
 
+fn pairing_client(state: &AppState, at: Endpoint) -> Result<Client, String> {
+    Client::unpinned(at.0, at.1)
+        .map(|c| c.named(state.core.display_name()))
+        .map_err(|e| localize_error(state.language(), &e.to_string()))
+}
+
+/// Eşleşmeyi başlatır. Daha önce eşleşmiş cihaz için de sertifika sabitlemesi yapılmaz: yeniden
+/// eşleşmenin nedeni çoğu zaman karşı tarafın sertifikasının değişmesidir.
 #[tauri::command]
 async fn start_pair(state: tauri::State<'_, AppState>, device_id: String) -> Result<(), String> {
     let lang = state.language();
-    let (ip, port) = locate(&state, &device_id).await.ok_or(
-        tr(lang, "Device not found. Make sure it is on and on the same Wi-Fi.", "Cihaz bulunamadı. Aynı Wi-Fi'te ve açık olduğundan emin olun."),
-    )?;
-    let client = Client::unpinned(ip, port).map_err(|e| localize_error(lang, &e.to_string()))?;
+    let candidates = state.candidates(&device_id);
+    let at = locate(&device_id, &state.core.identity.id, &candidates)
+        .await
+        .ok_or(tr(lang, "Device not found. Make sure it is on and on the same Wi-Fi.", "Cihaz bulunamadı. Aynı Wi-Fi'te ve açık olduğundan emin olun."))?;
+    let client = pairing_client(&state, at)?;
     client
         .pair_start(&state.core.identity)
         .await
-        .map_err(|e| localize_error(lang, &format!("{e:#}")))
+        .map_err(|e| localize_error(lang, &format!("{e:#}")))?;
+    state
+        .pending_pairings
+        .lock()
+        .unwrap()
+        .insert(device_id, PairAttempt { at, step: PairStep::Pin });
+    Ok(())
 }
 
 /// PIN gönderilir; iki ekranda da aynı olması gereken doğrulama kodu döner. Eşleşme,
-/// kullanıcı kodu gördükten sonra [`confirm_pair`] ile tamamlanır.
+/// [`confirm_pair`] ve [`finish_pair`] ile tamamlanır. Hatalı PIN'den sonra aynı
+/// deneme yeni bir PIN ile sürdürülebilir.
 #[tauri::command]
 async fn complete_pair(
     state: tauri::State<'_, AppState>,
@@ -827,53 +859,91 @@ async fn complete_pair(
     pin: String,
 ) -> Result<String, String> {
     let lang = state.language();
-    let (ip, port) = locate(&state, &device_id)
-        .await
-        .ok_or_else(|| tr(lang, "Device not found.", "Cihaz bulunamadı.").to_string())?;
-    let client = Client::unpinned(ip, port).map_err(|e| localize_error(lang, &e.to_string()))?;
+    let at = state
+        .pending_pairings
+        .lock()
+        .unwrap()
+        .get(&device_id)
+        .map(|p| p.at)
+        .ok_or_else(|| localize_error(lang, "pairing was not started"))?;
+    let client = pairing_client(&state, at)?;
     let mut pairing = Pairing::generate().map_err(|e| localize_error(lang, &format!("{e:#}")))?;
     let code = client
         .pair(&state.core.identity, &pin, &mut pairing)
         .await
-        .map_err(|e| format!("{}: {}", tr(lang, "Pairing failed", "Eşleşme başarısız"), localize_error(lang, &format!("{e:#}"))))?;
-    // Aynı cihaz için yarım kalan eski deneme atılır; en fazla birkaç saniye yaşar.
+        .map_err(|e| localize_error(lang, &format!("{e:#}")))?;
     state
         .pending_pairings
         .lock()
         .unwrap()
-        .retain(|k, _| k != &device_id);
-    state.pending_pairings.lock().unwrap().insert(device_id, pairing);
+        .insert(device_id, PairAttempt { at, step: PairStep::Verify(pairing) });
     Ok(code)
 }
 
-/// Kullanıcı doğrulama kodunu onayladıktan sonra eşleşmeyi tamamlar.
+/// Karşı cihazdan kodu göstermesini ister ve oradaki onayı bekler. Kod bu sırada iki ekranda da
+/// görünür. Kayıt burada yapılmaz: araya giren biri "onaylandı" diyebilir; son sözü
+/// [`finish_pair`] ile bu ekrandaki kullanıcı söyler.
 #[tauri::command]
-async fn confirm_pair(
-    state: tauri::State<'_, AppState>,
-    device_id: String,
-) -> Result<DeviceView, String> {
+async fn confirm_pair(state: tauri::State<'_, AppState>, device_id: String) -> Result<(), String> {
     let lang = state.language();
-    let pairing = state
+    let attempt = state.pending_pairings.lock().unwrap().remove(&device_id);
+    let Some(PairAttempt { at, step: PairStep::Verify(pairing) }) = attempt else {
+        return Err(localize_error(lang, "pairing was not started"));
+    };
+    let peer = pairing_client(&state, at)?
+        .confirm_pair(&state.core.identity, pairing)
+        .await
+        .map_err(|e| localize_error(lang, &format!("{e:#}")))?;
+    state
         .pending_pairings
         .lock()
         .unwrap()
-        .remove(&device_id)
-        .ok_or_else(|| localize_error(lang, "pairing was not started"))?;
-    let (ip, port) = locate(&state, &device_id)
-        .await
-        .ok_or_else(|| tr(lang, "Device not found.", "Cihaz bulunamadı.").to_string())?;
-    let client = Client::unpinned(ip, port).map_err(|e| localize_error(lang, &e.to_string()))?;
-    let peer = client
-        .confirm_pair(&state.core.identity, pairing)
-        .await
-        .map_err(|e| format!("{}: {}", tr(lang, "Pairing failed", "Eşleşme başarısız"), localize_error(lang, &format!("{e:#}"))))?;
-    state.core.peers.add(peer.clone()).map_err(|e| e.to_string())?;
-    Ok(device_view(&state, &peer))
+        .insert(device_id, PairAttempt { at, step: PairStep::Accepted(peer) });
+    Ok(())
 }
 
+/// Kullanıcı iki koda baktı: aynıysa eşleşme kaydedilir, değilse karşı tarafın kaydı da sildirilir.
+#[tauri::command]
+async fn finish_pair(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    same_code: bool,
+) -> Result<(), String> {
+    let lang = state.language();
+    let attempt = state.pending_pairings.lock().unwrap().remove(&device_id);
+    let Some(PairAttempt { at, step: PairStep::Accepted(peer) }) = attempt else {
+        return Err(localize_error(lang, "pairing was not started"));
+    };
+    if !same_code {
+        log::warn!("{}: kodlar farklı, eşleşme kaydedilmedi", peer.name);
+        if let Ok(client) = Client::pinned(&peer, at.0, at.1) {
+            let _ = tokio::time::timeout(Duration::from_secs(5), client.unpair()).await;
+        }
+        return Ok(());
+    }
+    state.devices.lock().unwrap().reached(&peer, at);
+    state.core.save_peer(peer).map_err(|e| e.to_string())
+}
+
+/// Eşleşmeyi kaldırır ve karşı cihaza da bildirir; yoksa orada "Eşleşmiş" görünmeye devam eder
+/// ama gönderim çalışmaz. Cihaz o an kapalıysa karşı taraf bunu ilk bağlantıda fark eder.
 #[tauri::command]
 async fn unpair(state: tauri::State<'_, AppState>, device_id: String) -> Result<(), String> {
-    state.core.peers.remove(&device_id).map_err(|e| e.to_string())
+    let candidates = state.candidates(&device_id);
+    let me = state.core.identity.id.clone();
+    let Some(peer) = state.core.remove_peer(&device_id).map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    tauri::async_runtime::spawn(async move {
+        if let Located::Ready((ip, port)) = locate_paired(&peer, &me, &candidates).await {
+            if let Ok(client) = Client::pinned(&peer, ip, port) {
+                if let Err(e) = client.unpair().await {
+                    log::info!("{} eşleşmenin kaldırıldığını öğrenemedi: {e:#}", peer.name);
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -894,6 +964,7 @@ async fn add_static_address(
             }
         })
         .map_err(|e| e.to_string())?;
+    state.monitor_wake.notify_one();
     Ok(settings_view(&state))
 }
 
@@ -910,6 +981,35 @@ async fn remove_static_address(
     Ok(settings_view(&state))
 }
 
+/// Tek gönderim hakkı. Düşünce (hata ya da bitiş) yeni gönderim başlatılabilir.
+struct SendSlot {
+    app: AppHandle,
+    cancel: CancelFlag,
+}
+
+impl SendSlot {
+    fn claim(app: &AppHandle, view: Value) -> Option<Self> {
+        let state = app.state::<AppState>();
+        let mut current = state.current_send.lock().unwrap();
+        if current.is_some() {
+            return None;
+        }
+        let cancel = CancelFlag::default();
+        *current = Some(cancel.clone());
+        *state.send_view.lock().unwrap() = Some(view);
+        Some(Self { app: app.clone(), cancel })
+    }
+}
+
+impl Drop for SendSlot {
+    fn drop(&mut self) {
+        let state = self.app.state::<AppState>();
+        *state.send_view.lock().unwrap() = None;
+        *state.current_send.lock().unwrap() = None;
+    }
+}
+
+/// Gönderimi başlatır ve hemen döner; sonuç `send-done` olayıyla bildirilir.
 #[tauri::command]
 async fn send_files(
     app: AppHandle,
@@ -923,97 +1023,98 @@ async fn send_files(
         .peers
         .get(&device_id)
         .ok_or_else(|| tr(lang, "Pair with this device first", "Önce bu cihazla eşleşin").to_string())?;
-    let (ip, port) = locate(&state, &device_id).await.ok_or(
-        tr(lang, "Device not found. Make sure the app is open on the other device.", "Cihaz bulunamadı. Uygulamanın karşı cihazda açık olduğundan emin olun."),
-    )?;
+    let peer_name = peer.display_name().to_string();
+    let target = json!({ "deviceId": device_id, "name": peer_name });
+    let slot = SendSlot::claim(&app, target.clone())
+        .ok_or_else(|| tr(lang, "A transfer is already in progress", "Devam eden bir gönderim var").to_string())?;
     let outgoing: Vec<OutgoingFile> = paths
         .iter()
         .map(|p| OutgoingFile::new(Path::new(p)))
         .collect();
-    let client = Client::pinned(&peer, ip, port).map_err(|e| localize_error(lang, &e.to_string()))?;
-    // Aynı anda tek gönderim: önceki bayrak hâlâ duruyorsa gönderim sürüyordur.
-    {
-        let current = state.current_send.lock().unwrap();
-        if current.as_ref().is_some_and(|c| !c.is_cancelled()) {
-            return Err(tr(lang, "A transfer is already in progress", "Devam eden bir gönderim var").to_string());
-        }
-    }
-    let cancel = CancelFlag::default();
-    *state.current_send.lock().unwrap() = Some(cancel.clone());
 
-    let app_done = app.clone();
-    let peer_name = peer.display_name().to_string();
-    let device_id_done = device_id.clone();
     tauri::async_runtime::spawn(async move {
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let emitter = app.clone();
-        let result = client
-            .send_files_cancellable(&outgoing, cancel, move |p| {
-                if last_emit.elapsed() > Duration::from_millis(200)
-                    || p.file_sent == p.file_size
-                {
-                    last_emit = Instant::now();
-                    let _ = emitter.emit(
-                        "send-progress",
-                        json!({
-                            "deviceId": device_id,
-                            "fileName": p.file_name,
-                            "fileIndex": p.file_index,
-                            "fileCount": p.file_count,
-                            "fileSent": p.file_sent,
-                            "fileSize": p.file_size,
-                            "totalSent": p.total_sent,
-                            "totalSize": p.total_size,
-                        }),
-                    );
-                }
-            })
-            .await;
-        let state = app_done.state::<AppState>();
-        let lang = state.language();
-        *state.current_send.lock().unwrap() = None;
-        match result {
-            Ok(summary) => {
-                let _ = app_done.emit(
-                    "send-done",
-                    json!({ "deviceId": device_id_done, "ok": true }),
-                );
-                show_band(
-                    &app_done,
-                    json!({ "mode": "sent", "peerName": peer_name, "count": summary.files.len() }),
-                );
+        let result = run_send(&app, &peer, &outgoing, &slot.cancel, target).await;
+        // Hak, olaydan önce bırakılır: arayüz olayı alınca hemen yeni gönderim başlatabilir.
+        drop(slot);
+        let done = match result {
+            Ok(count) => {
+                show_band(&app, json!({ "mode": "sent", "peerName": peer_name, "count": count }));
+                json!({ "deviceId": device_id, "ok": true, "paths": paths })
             }
             Err(e) => {
+                let lang = app.state::<AppState>().language();
                 // İptal bir hata sayılmaz; yalnızca ana pencere durumu gösterir.
                 let cancelled = e.downcast_ref::<Cancelled>().is_some();
-                let message = if cancelled {
-                    tr(lang, "Transfer cancelled", "Gönderim iptal edildi").to_string()
-                } else {
-                    localize_error(lang, &format!("{e:#}"))
-                };
+                let message = localize_error(lang, &format!("{e:#}"));
                 if !cancelled {
-                    log::warn!("gönderme başarısız: {message}");
+                    log::warn!("gönderme başarısız: {e:#}");
+                    show_band(&app, json!({ "mode": "error", "message": message }));
                 }
-                let _ = app_done.emit(
-                    "send-done",
-                    json!({
-                        "deviceId": device_id_done,
-                        "ok": false,
-                        "cancelled": cancelled,
-                        "message": message,
-                    }),
-                );
-                if !cancelled {
-                    show_band(&app_done, json!({ "mode": "error", "message": message }));
-                }
+                json!({
+                    "deviceId": device_id,
+                    "ok": false,
+                    "cancelled": cancelled,
+                    "needsPairing": pairing_lost(&e).is_some(),
+                    "message": message,
+                })
             }
-        }
+        };
+        let _ = app.emit("send-done", done);
     });
     Ok(())
 }
 
+async fn run_send(
+    app: &AppHandle,
+    peer: &Peer,
+    files: &[OutgoingFile],
+    cancel: &CancelFlag,
+    target: Value,
+) -> anyhow::Result<usize> {
+    let located = tokio::select! {
+        _ = cancel.cancelled() => return Err(anyhow::Error::new(Cancelled)),
+        l = find_peer(app, peer) => l,
+    };
+    let (ip, port) = match located {
+        Located::Ready(at) => at,
+        Located::PairingLost(lost) => return Err(anyhow::Error::new(lost)),
+        Located::NotFound => anyhow::bail!("the device was not found"),
+    };
+    let client = Client::pinned(peer, ip, port)?;
+    let emitter = app.clone();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let result = client
+        .send_files_cancellable(files, cancel.clone(), move |p| {
+            // Binlerce küçük dosyada da saniyede en fazla beş olay; son bayt her zaman bildirilir.
+            if last_emit.elapsed() < Duration::from_millis(200) && p.total_sent < p.total_size {
+                return;
+            }
+            last_emit = Instant::now();
+            let mut view = target.clone();
+            for (key, value) in [
+                ("fileName", json!(p.file_name)),
+                ("fileIndex", json!(p.file_index)),
+                ("fileCount", json!(p.file_count)),
+                ("fileSent", json!(p.file_sent)),
+                ("fileSize", json!(p.file_size)),
+                ("totalSent", json!(p.total_sent)),
+                ("totalSize", json!(p.total_size)),
+            ] {
+                view[key] = value;
+            }
+            *emitter.state::<AppState>().send_view.lock().unwrap() = Some(view.clone());
+            let _ = emitter.emit("send-progress", view);
+        })
+        .await;
+    if result.as_ref().is_err_and(|e| pairing_lost(e).is_some()) {
+        app.state::<AppState>().core.set_needs_pairing(&peer.id, true);
+    }
+    Ok(result?.files.len())
+}
+
 #[tauri::command]
 async fn send_clipboard(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     device_id: String,
     text: String,
@@ -1031,11 +1132,8 @@ async fn send_clipboard(
         .peers
         .get(&device_id)
         .ok_or_else(|| tr(lang, "Device is not paired", "Cihaz eşleşmemiş").to_string())?;
-    let (ip, port) = locate(&state, &device_id)
-        .await
-        .ok_or_else(|| tr(lang, "Device not found", "Cihaz bulunamadı").to_string())?;
-    Client::pinned(&peer, ip, port)
-        .map_err(|e| localize_error(lang, &e.to_string()))?
+    connect(&app, &peer)
+        .await?
         .send_clipboard(text)
         .await
         .map_err(|e| localize_error(lang, &format!("{e:#}")))
@@ -1067,6 +1165,12 @@ async fn choose_files(app: AppHandle) -> Option<Vec<String>> {
             .map(|p| p.to_string_lossy().to_string())
             .collect(),
     )
+}
+
+/// Sürüklenen yollardan yalnız dosyaları bırakır; klasör gönderilemez.
+#[tauri::command]
+async fn only_files(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|p| Path::new(p).is_file()).collect()
 }
 
 #[tauri::command]
@@ -1143,6 +1247,7 @@ async fn set_announce(state: tauri::State<'_, AppState>, on: bool) -> Result<(),
     discovery.set_announce(on);
     if on {
         discovery.announce_now().await;
+        state.monitor_wake.notify_one();
     }
     Ok(())
 }
@@ -1153,12 +1258,8 @@ fn take_initial_tab(state: tauri::State<'_, AppState>) -> Option<String> {
 }
 
 #[tauri::command]
-fn band_ready(app: AppHandle, state: tauri::State<'_, AppState>) {
-    if let Some(payload) = state.last_band.lock().unwrap().clone() {
-        if let Some(w) = app.get_webview_window("band") {
-            let _ = w.emit("band", payload);
-        }
-    }
+fn band_ready(state: tauri::State<'_, AppState>) -> Option<Value> {
+    state.band.lock().unwrap().current().cloned()
 }
 
 #[tauri::command]
@@ -1175,13 +1276,18 @@ async fn band_result(
     }
 }
 
-/// Bandı gizlemek yerine kapatır: gizli kalan pencere WebView sürecini tepside çalıştırmaya
-/// devam ettirir. Kapatılan band bir sonraki bildirimde yeniden oluşturulur.
+/// `seq` numaralı band kapandı: sırada bekleyen varsa gösterilir, yoksa pencere kapatılır
+/// (gizli kalan pencere WebView sürecini tepside çalıştırmaya devam ettirir).
 #[tauri::command]
-async fn hide_band(app: AppHandle) {
-    if let Some(w) = app.get_webview_window("band") {
-        let _ = w.close();
-    }
+async fn hide_band(app: AppHandle, seq: u64) {
+    let next = app.state::<AppState>().band.lock().unwrap().close(seq);
+    next_band(&app, next);
+}
+
+/// Bandın yüksekliğini içeriğine uydurur; uzun metinlerde düğmeler kesilmesin.
+#[tauri::command]
+async fn band_fit(app: AppHandle, height: f64) {
+    fit_band(&app, height);
 }
 
 #[tauri::command]
@@ -1216,6 +1322,7 @@ pub struct FirewallView {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Listeme değerleri (Inbound/Allow/Enabled) dil bağımsız olduğu için metin etiketlerine güvenilmez.
+/// Engelleme kuralı izin kuralından üstündür; Windows'un sorusuna "İptal" denince böyle bir kural oluşur.
 const FIREWALL_PROBE: &str = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
 $exe = {exe};
@@ -1224,20 +1331,27 @@ $cats = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Objec
 $rules = @(Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { "$($_.Direction)" -eq 'Inbound' -and "$($_.Action)" -eq 'Allow' -and "$($_.Enabled)" -eq 'True' });
 $profiles = @($rules | ForEach-Object { "$($_.Profile)" } | Select-Object -Unique);
 $missing = @($cats | Where-Object { $c = $_; -not ($profiles | Where-Object { $_ -match 'Any' -or $_ -match $c }) });
-$ok = ($on.Count -eq 0) -or ($rules.Count -gt 0 -and $missing.Count -eq 0);
+$blocks = @(Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { "$($_.Direction)" -eq 'Inbound' -and "$($_.Action)" -eq 'Block' -and "$($_.Enabled)" -eq 'True' } | ForEach-Object { "$($_.Profile)" });
+$blocked = @($cats | Where-Object { $c = $_; $blocks | Where-Object { $_ -match 'Any' -or $_ -match $c } });
+$ok = ($on.Count -eq 0) -or ($rules.Count -gt 0 -and $missing.Count -eq 0 -and $blocked.Count -eq 0);
 $public = [bool](@($cats | Where-Object { $_ -match 'Public' }).Count -gt 0);
 [pscustomobject]@{ allowed = [bool]$ok; rules = $rules.Count; networks = ($cats -join ', '); public = $public } | ConvertTo-Json -Compress
 "#;
 
 /// Yönetici onayı (UAC) ile "Ekosistem" adında gelen bağlantı izni ekler. Kural yalnızca
 /// Özel (Private) ve Etki Alanı (Domain) ağlarına açılır: kafe/havaalanı gibi Ortak (Public)
-/// ağlarda uygulama dışarıdan erişilemez.
+/// ağlarda uygulama dışarıdan erişilemez. Bu programı o ağlarda engelleyen kurallar izni
+/// etkisiz bırakacağı için kaldırılır; başka hiçbir kurala dokunulmaz.
 const FIREWALL_FIX: &str = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
 $exe = {exe};
 try {
-  Start-Process -FilePath 'netsh.exe' -ArgumentList @('advfirewall', 'firewall', 'add', 'rule', 'name=Ekosistem', 'dir=in', 'action=allow', ('program="' + $exe + '"'), 'enable=yes', 'profile=private,domain') -Verb RunAs -Wait -WindowStyle Hidden -ErrorAction Stop
-  exit 0
+  $inner = '$exe = ''' + $exe.Replace("'", "''") + '''
+Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { "$($_.Direction)" -eq "Inbound" -and "$($_.Action)" -eq "Block" -and "$($_.Profile)" -ne "Public" } | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName "Ekosistem" -Direction Inbound -Action Allow -Program $exe -Profile Private,Domain -ErrorAction Stop | Out-Null';
+  $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($inner));
+  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+  exit $p.ExitCode
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 "#;
 
@@ -1501,6 +1615,7 @@ pub fn run() {
             start_pair,
             complete_pair,
             confirm_pair,
+            finish_pair,
             unpair,
             rename_peer,
             add_static_address,
@@ -1509,6 +1624,7 @@ pub fn run() {
             cancel_send,
             send_clipboard,
             choose_files,
+            only_files,
             choose_download_dir,
             open_download_dir_cmd,
             open_path,
@@ -1518,6 +1634,8 @@ pub fn run() {
             take_initial_tab,
             take_initial_paths,
             band_ready,
+            band_fit,
+            current_send,
             band_result,
             hide_band,
             quit_app,
@@ -1544,21 +1662,6 @@ pub fn run() {
                 app: handle.clone(),
             });
             let core = Arc::new(Core::new(identity, peers, settings, bridge));
-            if certificate_renewed {
-                // Eski parmak izi geçersiz: bütün eşleşmeler karşı tarafta reddedilir.
-                show_band(
-                    &handle,
-                    json!({
-                        "mode": "error",
-                        "message": tr(
-                            language,
-                            "The device certificate was renewed; pair your devices again.",
-                            "Cihaz sertifikası yenilendi; cihazlarınızı yeniden eşleştirin."
-                        ),
-                    }),
-                );
-            }
-
             let (listener, port) = tauri::async_runtime::block_on(bind_listener(
                 ekosistem_core::protocol::DEFAULT_PORT,
                 true,
@@ -1594,18 +1697,35 @@ pub fn run() {
                 core,
                 discovery: RwLock::new(discovery),
                 announcing: AtomicBool::new(false),
-                devices: Mutex::new(HashMap::new()),
+                devices: Mutex::new(DeviceTable::default()),
+                monitor_wake: tokio::sync::Notify::new(),
                 pending_accepts: Mutex::new(HashMap::new()),
                 pending_pairings: Mutex::new(HashMap::new()),
-                last_band: Mutex::new(None),
+                band: Mutex::new(band::BandQueue::default()),
                 pending_tab: Mutex::new(None),
                 shutdown_tx: Mutex::new(Some(shutdown_tx)),
                 exiting: AtomicBool::new(false),
                 current_send: Mutex::new(None),
+                send_view: Mutex::new(None),
                 pending_paths: Mutex::new(Vec::new()),
                 main_ready: AtomicBool::new(false),
             });
             spawn_discovery_loop(handle.clone(), rx);
+            spawn_monitor(handle.clone());
+            if certificate_renewed {
+                // Eski parmak izi geçersiz: bütün eşleşmeler karşı tarafta reddedilir.
+                show_band(
+                    &handle,
+                    json!({
+                        "mode": "error",
+                        "message": tr(
+                            language,
+                            "The device certificate was renewed; pair your devices again.",
+                            "Cihaz sertifikası yenilendi; cihazlarınızı yeniden eşleştirin."
+                        ),
+                    }),
+                );
+            }
             build_tray(app)?;
             #[cfg(windows)]
             apply_explorer_menu(&handle);
@@ -1639,9 +1759,13 @@ pub fn run() {
             }
         }
         tauri::RunEvent::WindowEvent { label, event, .. } => {
+            if label == "band" {
+                windows::on_band_event(app, &event);
+            }
             if label == "main" {
                 if let tauri::WindowEvent::Destroyed = event {
                     let state = app.state::<AppState>();
+                    state.announcing.store(false, Ordering::Relaxed);
                     state.discovery().set_announce(false);
                     // Yeni pencere açılınca sayfa yeniden dinlemeye başlayana dek beklet.
                     state.main_ready.store(false, Ordering::Relaxed);

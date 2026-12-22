@@ -8,7 +8,6 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -82,17 +81,16 @@ import java.text.DateFormat
 import java.util.Date
 
 /** Uygulamanın içindeki belge kitaplığı: taranmış PDF'leri listeler, açar, yeniden adlandırır, gönderir. */
-class ScanLibraryActivity : ComponentActivity() {
-    private val container get() = (application as EkosistemApp).container
-
-    override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(AppLocale.wrap(newBase))
-    }
-
+class ScanLibraryActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { EkosistemTheme { ScanLibraryScreen(container) { finish() } } }
+        setContent {
+            EkosistemTheme {
+                ScanLibraryScreen(container) { finish() }
+                PairingDialogs(container)
+            }
+        }
     }
 }
 
@@ -117,8 +115,8 @@ fun ScanLibraryScreen(container: Container, onFinish: () -> Unit) {
         if (target == null) {
             picking = doc
         } else {
-            sending = doc
-            sendFile(context, target, store.pdfFile(doc.id), store.fileNameFor(doc.title), "application/pdf", deleteAfter = false)
+            val started = sendFile(context, target, store.pdfFile(doc.id), store.fileNameFor(doc.title), "application/pdf", deleteAfter = false)
+            if (started) sending = doc
         }
     }
 
@@ -321,7 +319,7 @@ private fun ScanDetail(
             title = { Text(doc.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             navigationIcon = { TextButton(onClick = onBack) { Text(stringResource(R.string.back)) } },
             actions = {
-                IconButton(onClick = onRename) { Text(stringResource(R.string.rename)) }
+                TextButton(onClick = onRename) { Text(stringResource(R.string.rename)) }
                 IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, stringResource(R.string.delete)) }
             },
         )

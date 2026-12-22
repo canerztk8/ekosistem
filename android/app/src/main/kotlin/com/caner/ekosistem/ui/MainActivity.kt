@@ -8,15 +8,14 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -56,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,93 +72,38 @@ import com.caner.ekosistem.Incoming
 import com.caner.ekosistem.R
 import com.caner.ekosistem.ReceiverState
 import com.caner.ekosistem.ReceivedItem
+import com.caner.ekosistem.UploadState
 import com.caner.ekosistem.core.Device
-import com.caner.ekosistem.core.Discovery
 import com.caner.ekosistem.core.MediaStoreSink
 import com.caner.ekosistem.core.Util
 import com.caner.ekosistem.service.ListenService
+import com.caner.ekosistem.service.UploadService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Ana ekran. Alıcı sunucusu yalnızca bu ekran görünürken çalışır (kullanıcı tercihi:
- * telefon arka planda sürekli dinlemez); ekran kapanınca 15 saniye içinde tamamen durur.
- * Dosya alınırken ekran açık tutulur ve alıcı aktarım bitene dek kapatılmaz.
+ * Ana ekran. "Arka planda al" kapalıysa alıcı yalnızca uygulamanın bir ekranı görünürken çalışır;
+ * ekran kapanınca kısa süre içinde durur (bkz. [Container.screenHidden]). Dosya alınırken ekran açık
+ * tutulur ve alıcı aktarım bitene dek kapatılmaz.
  */
-class MainActivity : ComponentActivity() {
-    private val container get() = (application as EkosistemApp).container
-    private var discovery: Discovery? = null
-    private var stopJob: Job? = null
-    private val main = Handler(Looper.getMainLooper())
+class MainActivity : BaseActivity() {
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
-
-    override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(AppLocale.wrap(newBase))
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent { EkosistemTheme { MainScreen(container) { recreate() } } }
+        if (savedInstanceState == null) askNotificationPermission()
     }
 
     override fun onStart() {
         super.onStart()
-        stopJob?.cancel()
-        container.screenShown()
-        container.startReceiver()
-        // "Arka planda al" açık ama servis telefon ya da sistem tarafından durdurulmuşsa yeniden başlat.
-        if (container.backgroundReceiving()) ListenService.start(this)
-        startDiscovery()
-        askNotificationPermission()
+        container.mainScreenVisible = true
     }
 
     override fun onStop() {
         super.onStop()
-        discovery?.stop()
-        discovery = null
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        container.screenHidden()
-        // Arka planda alma açıksa alıcıyı dinleme servisi çalıştırır; burada yalnızca cihaz listesi temizlenir.
-        if (container.backgroundReceiving()) {
-            container.clearDevices()
-            return
-        }
-        // Ekran dönme gibi kısa aralar için alıcıyı 15 saniye açık tut; sonra tamamen kapat.
-        // Dosya alınıyorsa aktarımın bitmesi beklenir (yarım kalmasın). İş etkinliğe değil uygulamaya
-        // bağlıdır: geri tuşuyla çıkıldığında alıcı açık kalmaz.
-        stopJob = container.appScope.launch {
-            delay(15_000)
-            withTimeoutOrNull(RECEIVE_WAIT_MS) { container.incoming.first { it == null } }
-            container.stopReceiver()
-            container.clearDevices()
-        }
-    }
-
-    private fun startDiscovery() {
-        val d = Discovery(
-            context = this,
-            identity = container.identity,
-            httpsPort = container.receivePort,
-            peers = container.peers,
-            onFound = { device -> main.post { container.upsertDevice(device) } },
-            onLost = { device -> main.post { container.removeDevice(device.id) } },
-            // Arka planda alma açıksa mDNS kaydını dinleme servisi tutar; ikisi birden kaydolmaz.
-            registerService = !container.backgroundReceiving(),
-        )
-        discovery = d
-        d.start()
-        d.setAnnouncing(true)
-    }
-
-    /** "Arka planda al" ayarı değişince keşfi yeniden kurar: mDNS kaydının sahibi değişmiştir. */
-    fun restartDiscovery() {
-        discovery?.stop()
-        startDiscovery()
+        container.mainScreenVisible = false
     }
 
     private fun askNotificationPermission() {
@@ -169,11 +114,6 @@ class MainActivity : ComponentActivity() {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-
-    private companion object {
-        /** Dosya alınırken ekran kapalı olsa bile alıcının en fazla bu kadar açık kalması. */
-        const val RECEIVE_WAIT_MS = 6 * 60 * 60 * 1000L
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -181,13 +121,12 @@ class MainActivity : ComponentActivity() {
 fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
     val receiver by container.receiver.collectAsStateWithLifecycle()
     val incoming by container.incoming.collectAsStateWithLifecycle()
-    val pairRequest by container.pairRequest.collectAsStateWithLifecycle()
-    val pairVerify by container.pairVerify.collectAsStateWithLifecycle()
     val message by container.message.collectAsStateWithLifecycle()
     val clipboardNotice by container.clipboard.collectAsStateWithLifecycle()
     val devices by container.devices.collectAsStateWithLifecycle()
     val received by container.received.collectAsStateWithLifecycle()
-    val peersVersion by container.peersVersion.collectAsStateWithLifecycle()
+    val staticAddresses by container.staticAddresses.collectAsStateWithLifecycle()
+    val upload by container.upload.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -196,6 +135,16 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
     var menuOpen by remember { mutableStateOf(false) }
     var pairing by remember { mutableStateOf<Device?>(null) }
     var renaming by remember { mutableStateOf<Device?>(null) }
+    var unpairing by remember { mutableStateOf<Device?>(null) }
+    // Dosya seçici ayrı bir uygulamadır; açıkken bu etkinlik yeniden oluşturulabilir.
+    var sendingTo by rememberSaveable { mutableStateOf<String?>(null) }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val target = container.devices.value.firstOrNull { it.id == sendingTo }
+        sendingTo = null
+        if (target != null && uris.isNotEmpty() && !UploadService.start(context, target, uris, null)) {
+            container.showMessage(context.getString(R.string.err_busy))
+        }
+    }
     var deleting by remember { mutableStateOf<ReceivedItem?>(null) }
     var addingAddress by remember { mutableStateOf(false) }
     var sendingText by remember { mutableStateOf(false) }
@@ -270,9 +219,8 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
         }
         container.consumeClipboard()
     }
-    LaunchedEffect(peersVersion) { probeStaticAddresses(container) }
     // Dosya alınırken ekranın kapanması (ve 15 saniye sonra alıcının durması) engellenir.
-    LaunchedEffect(incoming) {
+    LaunchedEffect(incoming != null) {
         val window = (context as? Activity)?.window ?: return@LaunchedEffect
         if (incoming != null) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -320,7 +268,6 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
                                 menuOpen = false
                                 val enabled = !container.backgroundReceiving()
                                 ListenService.setEnabled(context, enabled)
-                                (context as? MainActivity)?.restartDiscovery()
                                 if (enabled && needsBackgroundSetup(context)) showBackgroundSetup = true
                             },
                         )
@@ -336,6 +283,13 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { ReceiverCard(receiver, incoming) }
+            if (upload != UploadState.Idle) {
+                item {
+                    Card(Modifier.fillMaxWidth()) {
+                        UploadStatus(container, Modifier.padding(16.dp), onDone = {}, onClose = {})
+                    }
+                }
+            }
             item { QuickActions() }
             item { SectionTitle(stringResource(R.string.section_devices)) }
             if (devices.isEmpty()) {
@@ -349,9 +303,17 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
             items(devices, key = { it.id }) { device ->
                 DeviceRow(
                     device = device,
+                    onSend = {
+                        sendingTo = device.id
+                        try {
+                            pickFiles.launch(arrayOf("*/*"))
+                        } catch (e: ActivityNotFoundException) {
+                            container.showMessage(context.getString(R.string.no_file_picker))
+                        }
+                    },
                     onPair = { pairing = device },
                     onRename = { renaming = device },
-                    onUnpair = { container.peers.get(device.id)?.let { container.unpair(it) } },
+                    onUnpair = { unpairing = device },
                 )
             }
             item { SectionTitle(stringResource(R.string.section_received)) }
@@ -373,8 +335,8 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            if (container.staticAddresses().isNotEmpty()) {
-                item { StaticAddressesRow(container) }
+            if (staticAddresses.isNotEmpty()) {
+                item { StaticAddressesRow(staticAddresses, container::removeStaticAddress) }
             }
         }
     }
@@ -402,6 +364,20 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
         )
     }
     renaming?.let { device -> RenameDialog(container, device) { renaming = null } }
+    unpairing?.let { device ->
+        AlertDialog(
+            onDismissRequest = { unpairing = null },
+            title = { Text(stringResource(R.string.unpair)) },
+            text = { Text(stringResource(R.string.unpair_confirm, device.name)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    unpairing = null
+                    container.unpair(device.id)
+                }) { Text(stringResource(R.string.unpair)) }
+            },
+            dismissButton = { TextButton(onClick = { unpairing = null }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
     deleting?.let { item ->
         AlertDialog(
             onDismissRequest = { deleting = null },
@@ -424,14 +400,13 @@ fun MainScreen(container: Container, onLanguageChanged: () -> Unit) {
             container = container,
             device = device,
             onPaired = { paired ->
-                container.upsertDevice(paired)
                 pairing = null
+                container.showMessage(context.getString(R.string.paired_with, paired.name))
             },
             onDismiss = { pairing = null },
         )
     }
-    pairRequest?.let { PairCodeDialog(it) { container.dismissPairRequest() } }
-    pairVerify?.let { PairVerifyDialog(it) { confirmed -> container.answerPairVerify(confirmed) } }
+    PairingDialogs(container)
     if (update != UpdateState.Idle) {
         UpdateDialog(update) { update = UpdateState.Idle }
     }
@@ -513,21 +488,52 @@ private fun ReceiverCard(receiver: ReceiverState, incoming: Incoming?) {
 }
 
 @Composable
-private fun DeviceRow(device: Device, onPair: () -> Unit, onRename: () -> Unit, onUnpair: () -> Unit) {
+private fun DeviceRow(
+    device: Device,
+    onSend: () -> Unit,
+    onPair: () -> Unit,
+    onRename: () -> Unit,
+    onUnpair: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.padding(start = 16.dp, top = 8.dp, end = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(Modifier.weight(1f)) {
-                Text(device.name, style = MaterialTheme.typography.titleSmall)
+                Text(device.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "${platformLabel(device.platform)} · ${device.host.hostAddress}",
+                    deviceStatus(device),
                     style = MaterialTheme.typography.bodySmall,
+                    color = if (device.needsPairing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                device.address?.host?.hostAddress?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            when {
+                device.ready -> Button(onClick = onSend) { Text(stringResource(R.string.send_files)) }
+                device.paired -> Button(onClick = onPair) { Text(stringResource(R.string.pair_again)) }
+                else -> Button(onClick = onPair) { Text(stringResource(R.string.pair)) }
             }
             if (device.paired) {
-                TextButton(onClick = onRename) { Text(stringResource(R.string.rename)) }
-                TextButton(onClick = onUnpair) { Text(stringResource(R.string.unpair)) }
-            } else {
-                Button(onClick = onPair) { Text(stringResource(R.string.pair)) }
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more))
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.rename)) },
+                            onClick = { menuOpen = false; onRename() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.unpair)) },
+                            onClick = { menuOpen = false; onUnpair() },
+                        )
+                    }
+                }
             }
         }
     }
@@ -570,16 +576,13 @@ fun formatReceivedAt(context: Context, at: Long): String {
 }
 
 @Composable
-private fun StaticAddressesRow(container: Container) {
-    val addresses = container.staticAddresses()
+private fun StaticAddressesRow(addresses: List<String>, onRemove: (String) -> Unit) {
     Column {
         Text(stringResource(R.string.manually_added), style = MaterialTheme.typography.titleSmall)
         addresses.forEach { address ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(address, Modifier.weight(1f))
-                TextButton(onClick = { container.removeStaticAddress(address) }) {
-                    Text(stringResource(R.string.remove))
-                }
+                TextButton(onClick = { onRemove(address) }) { Text(stringResource(R.string.remove)) }
             }
         }
     }
@@ -683,11 +686,14 @@ private fun openLink(context: Context, url: String): Boolean {
 private fun openUri(context: Context, location: String) {
     try {
         val uri = Uri.parse(location)
+        val mime = context.contentResolver.getType(uri)
         context.startActivity(
-            Intent(Intent.ACTION_VIEW, uri)
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
         )
-    } catch (e: ActivityNotFoundException) {
+    } catch (e: Exception) {
+        // Açan uygulama yok ya da dosya bu arada silinmiş.
         (context.applicationContext as EkosistemApp).container.showMessage(
             AppLocale.localized(context).getString(R.string.no_app_to_open),
         )

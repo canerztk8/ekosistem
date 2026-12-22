@@ -11,10 +11,10 @@
     <string name="section_devices">Devices</string>
     <string name="section_received">Received in this session</string>
     <string name="no_received">No files received yet.</string>
-    <string name="share_hint">To send something, choose Share → Ekosistem in any app.</string>
+    <string name="share_hint">You can also send from any app: Share → Ekosistem.</string>
     <string name="receiver_on">Receiver on</string>
     <string name="receiver_off">Receiver off</string>
-    <string name="receiver_on_hint">While this screen is open you can receive files from the computer. Open the Ekosistem window on the computer and pick this phone.</string>
+    <string name="receiver_on_hint">The computer can send files to this phone now. Open the Ekosistem window on the computer and pick this phone.</string>
     <string name="receiver_off_hint">When the screen is off the phone does not listen; battery use drops to zero.</string>
     <string name="computer_label">Computer</string>
     <string name="phone_label">Phone</string>
@@ -39,7 +39,7 @@
     <string name="save">Save</string>
     <string name="cancel">Cancel</string>
     <string name="ok">OK</string>
-    <string name="device_name_saved">Device name saved (used the next time the app opens)</string>
+    <string name="device_name_saved">Device name saved</string>
     <string name="receiver_failed">Could not start the receiver: %1$s</string>
     <string name="paired_with">Paired with %1$s</string>
     <string name="received_one">%1$s: \'%2$s\' received</string>
@@ -69,10 +69,8 @@
     <string name="pair_title">Pair with %1$s</string>
     <string name="pair_requesting">Requesting a code from the other device…</string>
     <string name="pair_enter_code">Enter the 6-digit code shown on %1$s</string>
-    <string name="pair_start_failed">Could not start pairing: %1$s</string>
     <string name="code">Code</string>
     <string name="wrong_code">Wrong code, or it expired</string>
-    <string name="pair_failed">Pairing failed: %1$s</string>
 
     <!-- Add address -->
     <string name="add_address_title">Add device address</string>
@@ -121,8 +119,8 @@
     <string name="update_failed_checksum">The downloaded file did not verify. Please try again.</string>
 
     <!-- Errors -->
-    <string name="err_cert">The device certificate does not match; pair again</string>
-    <string name="err_connect">Could not connect to the device (it is off or on another network)</string>
+    <string name="err_cert">The other device\'s certificate has changed; pair again</string>
+    <string name="err_connect">Could not reach the device. Make sure Ekosistem is running there and both devices are on the same network.</string>
     <string name="err_declined">The other device declined the transfer</string>
     <string name="err_cancelled">Transfer cancelled</string>
     <string name="err_unknown">Something went wrong</string>
@@ -134,10 +132,8 @@
     <string name="pair_verify_hint">Pair only if both devices show the same code.</string>
     <string name="pair_verify_yes">Yes, same code</string>
     <string name="pair_verify_no">No</string>
-    <string name="pair_check_title">Check the code</string>
-    <string name="pair_check_text">Does %1$s show the same code? Continue only if both codes are identical.</string>
+    <string name="pair_check_text">%1$s confirmed. Was this the code shown there?</string>
     <string name="pair_check_yes">Same code, pair</string>
-    <string name="pair_check_no">Cancel</string>
     <string name="pair_verify_rejected">The other device did not confirm the code</string>
 
     <!-- Upload service notifications -->
@@ -146,7 +142,6 @@
     <string name="notif_sending">Sending: %1$s · %2$d%%</string>
     <string name="notif_sent">Sent to %1$s</string>
     <string name="notif_failed">Could not send: %1$s</string>
-    <string name="notif_cancelled">Transfer cancelled</string>
     <string name="channel_name">File transfer</string>
     <string name="channel_receive">Incoming files</string>
     <string name="channel_received">File arrived alerts</string>
@@ -218,4 +213,28 @@
     <string name="scan_page_number">Page %1$d</string>
     <string name="scan_recognized_text">Recognized text</string>
     <string name="scan_delete_confirm">Delete \"%1$s\"? The PDF and its pages are removed from the phone.</string>
+
+    <!-- Device state, sending and errors -->
+    <string name="send_files">Send files</string>
+    <string name="pair_again">Pair again</string>
+    <string name="needs_pairing">No longer paired on the other device</string>
+    <string name="offline_badge">Paired, not reachable now</string>
+    <string name="unpair_confirm">Unpair \'%1$s\'? You will need to pair again to send or receive files.</string>
+    <string name="unpaired_by">%1$s removed the pairing</string>
+    <string name="pair_waiting">Compare this code with the one on %1$s and confirm it there first…</string>
+    <string name="address_no_answer">No Ekosistem answered at %1$s. The address is saved and will be tried again.</string>
+    <string name="no_file_picker">No app on this phone can pick files</string>
+    <string name="text_file_name">Text.txt</string>
+    <string name="notif_pair_request">%1$s wants to pair. Code: %2$s</string>
+    <string name="notif_pair_verify">%1$s is waiting for you to confirm the pairing code. Tap to open.</string>
+    <string name="err_pairing_lost">The other device no longer recognizes this phone; pair again</string>
+    <string name="err_too_many">Too many attempts. Wait 10 minutes and try again.</string>
+    <string name="err_corrupted">A file arrived damaged, so the transfer was stopped. Try again.</string>
+    <string name="err_file_unreadable">The file could not be opened; it may have been moved or deleted</string>
+    <string name="err_file_changed">The file changed while it was being sent. Try again.</string>
+    <string name="err_nothing_to_send">There is nothing to send</string>
+    <string name="err_timeout">The other device did not respond in time</string>
+    <string name="err_connection_lost">The connection was lost</string>
+    <string name="err_time_limit">Android stopped the transfer because it ran for 6 hours</string>
+    <string name="err_unknown_detail">Something went wrong (%1$s)</string>
 </resources>

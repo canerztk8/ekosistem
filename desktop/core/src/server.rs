@@ -2,7 +2,7 @@
 
 use crate::pairing::{self, Ephemeral, PairVerifyRequest};
 use crate::protocol::*;
-use crate::transfer::{part_path_for, receive_file, ReceivedFile};
+use crate::transfer::{receive_file, ReceivedFile};
 use crate::{Identity, Peer, PeerStore, Settings};
 use anyhow::Result;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsAcceptor;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -26,15 +26,19 @@ pub const PIN_TTL: Duration = Duration::from_secs(120);
 /// Doğru PIN'den sonra kullanıcı iki ekranı karşılaştırana kadar geçebilecek süre.
 pub const VERIFY_TTL: Duration = Duration::from_secs(120);
 /// Kabul eden ekrandaki "kod aynı mı?" sorusunun süresi.
-pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
-pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Başlatanın okuma süresinden (30 sn) kısa olmalı: yoksa yalnız bir taraf eşleşmeyi kaydeder.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(25);
+/// "Kabul ediyor musunuz?" sorusunun süresi; gönderenin okuma süresinden (60 sn) kısadır.
+pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(45);
 pub const STALE_TRANSFER: Duration = Duration::from_secs(3600);
+/// Bu süre hiç dosya gelmeyen aktarım kapatılır; tamamlanan dosyalar kullanıcıya bildirilir.
+pub const TRANSFER_IDLE: Duration = Duration::from_secs(15 * 60);
 pub const MAX_PENDING_PAIRS: usize = 3;
 pub const MAX_FILES_PER_TRANSFER: usize = 2000;
 /// Bu kadar hatalı PIN denemesinden sonra bekleyen tüm kodlar geçersiz sayılır (docs/PROTOCOL.md).
 pub const MAX_FAILED_PINS: u32 = 5;
 /// Bir IP adresinin 10 dakikada başlatabileceği eşleşme sayısı.
-pub const MAX_PAIR_STARTS_PER_IP: usize = 3;
+pub const MAX_PAIR_STARTS_PER_IP: usize = 6;
 const PAIR_START_WINDOW: Duration = Duration::from_secs(600);
 
 /// Arayüzün (tepsi uygulaması) sağlaması gereken geri çağırmalar.
@@ -53,6 +57,10 @@ pub trait UiHooks: Send + Sync + 'static {
     /// Aktarım tamamlandı.
     fn on_received(&self, _peer_name: &str, _files: &[ReceivedFile]) {}
     fn on_paired(&self, _peer: &Peer) {}
+    /// Karşı cihaz eşleşmeyi kaldırdı; kayıt burada da silindi.
+    fn on_unpaired(&self, _peer: &Peer) {}
+    /// Bir cihazın "yeniden eşleşme gerekli" durumu değişti.
+    fn on_peers_changed(&self) {}
     fn on_clipboard(&self, _peer_name: &str, _text: &str) {}
 }
 
@@ -81,7 +89,10 @@ pub struct Transfer {
     pub peer: Peer,
     pub files: Vec<FileDesc>,
     pub received: HashMap<String, ReceivedFile>,
-    pub created: Instant,
+    /// Son dosyanın başladığı ya da bittiği an.
+    pub last_activity: Instant,
+    /// Şu anda yazılan dosya sayısı; büyük bir dosya sürerken aktarım bayat sayılmaz.
+    pub active: usize,
 }
 
 pub struct Core {
@@ -93,6 +104,10 @@ pub struct Core {
     pub transfers: Mutex<HashMap<String, Transfer>>,
     failed_pins: Mutex<(u32, Instant)>,
     pair_starts: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    /// Karşı tarafta artık geçerli olmayan eşleşmeler. Kayıt silinmez (takma ad ve geçici
+    /// durumlar için); arayüz "Yeniden eşleş" gösterir. Yalnız bellekte tutulur ve her
+    /// bağlantıda yeniden belirlenir.
+    lost_pairings: Mutex<HashSet<String>>,
     pub ui: Arc<dyn UiHooks>,
 }
 
@@ -112,6 +127,7 @@ impl Core {
             transfers: Mutex::new(HashMap::new()),
             failed_pins: Mutex::new((0, Instant::now())),
             pair_starts: Mutex::new(HashMap::new()),
+            lost_pairings: Mutex::new(HashSet::new()),
             ui,
         }
     }
@@ -129,13 +145,50 @@ impl Core {
             .unwrap_or_else(|| self.identity.name.clone())
     }
 
-    /// Bir saat'ten eski aktarımları temizler.
-    pub async fn purge_stale(&self) {
+    /// Karşı taraf bu eşleşmeyi hâlâ tanıyor mu; `true` ise yeniden eşleşmek gerekir.
+    pub fn needs_pairing(&self, peer_id: &str) -> bool {
+        self.lost_pairings.lock().unwrap().contains(peer_id)
+    }
+
+    pub fn set_needs_pairing(&self, peer_id: &str, lost: bool) {
+        let changed = {
+            let mut guard = self.lost_pairings.lock().unwrap();
+            if lost {
+                self.peers.get(peer_id).is_some() && guard.insert(peer_id.to_string())
+            } else {
+                guard.remove(peer_id)
+            }
+        };
+        if changed {
+            log::info!("{peer_id}: yeniden eşleşme gerekli = {lost}");
+            self.ui.on_peers_changed();
+        }
+    }
+
+    /// Yeni eşleşmeyi kaydeder ve eski "yeniden eşleş" durumunu temizler.
+    pub fn save_peer(&self, peer: Peer) -> Result<()> {
+        let id = peer.id.clone();
+        self.peers.add(peer)?;
+        self.set_needs_pairing(&id, false);
+        Ok(())
+    }
+
+    /// Eşleşmeyi siler; silinen kaydı döndürür.
+    pub fn remove_peer(&self, peer_id: &str) -> Result<Option<Peer>> {
+        let peer = self.peers.get(peer_id);
+        self.peers.remove(peer_id)?;
+        self.lost_pairings.lock().unwrap().remove(peer_id);
+        Ok(peer)
+    }
+
+    /// Göndereni kaybolmuş aktarımları kapatır. Tamamlanan dosyalar klasörde kalır; kullanıcı
+    /// bunları bildirimle öğrenir. Süresi dolan eşleşme kayıtları da burada temizlenir.
+    pub fn purge_stale(&self) {
         let stale: Vec<Transfer> = {
             let mut transfers = self.transfers.lock().unwrap();
             let ids: Vec<String> = transfers
                 .iter()
-                .filter(|(_, t)| t.created.elapsed() > STALE_TRANSFER)
+                .filter(|(_, t)| t.active == 0 && t.last_activity.elapsed() > TRANSFER_IDLE)
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.iter()
@@ -143,10 +196,38 @@ impl Core {
                 .collect()
         };
         for t in stale {
-            for f in t.received.values() {
-                let _ = tokio::fs::remove_file(part_path_for(&f.path)).await;
-            }
+            self.report_received(&t);
         }
+        self.prune_pending(&mut self.pending.lock().unwrap());
+        self.verify
+            .lock()
+            .unwrap()
+            .retain(|_, v| v.expires > Instant::now());
+        self.pair_starts.lock().unwrap().retain(|_, starts| {
+            starts.retain(|t| t.elapsed() < PAIR_START_WINDOW);
+            !starts.is_empty()
+        });
+    }
+
+    /// Aktarımda tamamlanan dosyaları bildirir; hiçbiri tamamlanmadıysa sessiz kalır.
+    fn report_received(&self, t: &Transfer) {
+        let files: Vec<ReceivedFile> = t
+            .files
+            .iter()
+            .filter_map(|f| t.received.get(&f.id).cloned())
+            .collect();
+        if !files.is_empty() {
+            self.ui.on_received(t.peer.display_name(), &files);
+        }
+    }
+
+    /// Aktarımı yalnız sahibi olan cihaz kapatabilir.
+    fn take_transfer(&self, tid: &str, peer: &Peer) -> Option<Transfer> {
+        let mut transfers = self.transfers.lock().unwrap();
+        if transfers.get(tid)?.peer.id != peer.id {
+            return None;
+        }
+        transfers.remove(tid)
     }
 
     /// Başlangıçta yarım kalmış aktarım dosyalarını temizler. Uzantı uygulamaya özgüdür
@@ -276,6 +357,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/transfer/{tid}/done", post(done))
         .route("/v1/transfer/{tid}/cancel", post(cancel))
         .route("/v1/clipboard", post(clipboard))
+        .route("/v1/unpair", post(unpair))
         // Kimliksiz uç noktalar dahil tüm JSON gövdesi belleğe alınır; sınır bunu kötüye
         // kullanarak bellek doldurulmasını (kimlik doğrulamasız) engeller.
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
@@ -320,6 +402,16 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let tls = core.identity.tls_server_config()?;
+    let janitor = {
+        let core = Arc::downgrade(&core);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(core) = core.upgrade() else { break };
+                core.purge_stale();
+            }
+        })
+    };
     let std_listener = listener.into_std()?;
     let handle = axum_server::Handle::new();
     let server = axum_server::from_tcp(std_listener)
@@ -332,7 +424,9 @@ pub async fn serve(
         shutdown.await;
         handle.graceful_shutdown(None);
     });
-    server.await?;
+    let result = server.await;
+    janitor.abort();
+    result?;
     Ok(())
 }
 
@@ -368,10 +462,15 @@ async fn pair_start(
     }
     let mut pending = core.pending.lock().unwrap();
     core.prune_pending(&mut pending);
+    // Aynı cihazın yeni isteği eskisinin yerine geçer; ekranda yalnız son kod görünür.
+    pending.retain(|_, p| p.peer_id != req.id);
     if pending.len() >= MAX_PENDING_PAIRS {
         return Err(ApiError::TooMany);
     }
-    let pin = crate::util::new_pin();
+    let mut pin = crate::util::new_pin();
+    while pending.contains_key(&pin) {
+        pin = crate::util::new_pin();
+    }
     let entry = PendingPair {
         pin: pin.clone(),
         peer_id: req.id.clone(),
@@ -442,7 +541,7 @@ async fn pair(
     let nonce = hex::encode(ephemeral.nonce());
     {
         let mut verify = core.verify.lock().unwrap();
-        verify.retain(|_, v| v.expires > Instant::now());
+        verify.retain(|_, v| v.expires > Instant::now() && v.peer_id != req.id);
         if verify.len() >= MAX_PENDING_PAIRS {
             return Err(ApiError::TooMany);
         }
@@ -538,9 +637,21 @@ async fn pair_verify(
         paired_at: crate::util::now_millis(),
         alias: None,
     };
-    core.peers.add(peer.clone())?;
+    core.save_peer(peer.clone())?;
     core.ui.on_paired(&peer);
     Ok(Json(PairVerifyResponse { ok: true }))
+}
+
+/// Karşı cihaz eşleşmeyi kaldırdı: kayıt burada da silinir. Yoksa bu taraf "Eşleşmiş" gösterir
+/// ama her gönderim reddedilir.
+async fn unpair(
+    State(core): State<Arc<Core>>,
+    Extension(peer): Extension<Peer>,
+) -> Result<Json<Value>, ApiError> {
+    core.remove_peer(&peer.id)?;
+    log::info!("{} eşleşmeyi kaldırdı", peer.name);
+    core.ui.on_unpaired(&peer);
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn auth(State(core): State<Arc<Core>>, mut req: Request, next: Next) -> Response {
@@ -557,6 +668,8 @@ async fn auth(State(core): State<Arc<Core>>, mut req: Request, next: Next) -> Re
     let peer = bearer.and_then(|secret| core.peers.by_secret(secret));
     match peer {
         Some(peer) => {
+            // Sırrı bilen cihaz bizi hâlâ tanıyor demektir.
+            core.set_needs_pairing(&peer.id, false);
             req.extensions_mut().insert(peer);
             next.run(req).await
         }
@@ -599,11 +712,11 @@ async fn prepare(
         return Err(ApiError::Declined);
     }
 
-    core.purge_stale().await;
+    core.purge_stale();
     let dir = core.download_dir();
     tokio::fs::create_dir_all(&dir).await?;
     // Gönderen 50 GB'ı boş yere yüklemesin: yer yoksa aktarım başlamadan reddedilir.
-    let needed: u64 = req.files.iter().map(|f| f.size).sum();
+    let needed = total_size(&req.files);
     if let Some(free) = available_bytes(&dir) {
         if needed > free.saturating_sub(MIN_FREE_BYTES) {
             return Err(ApiError::InsufficientStorage(format!(
@@ -621,7 +734,8 @@ async fn prepare(
             peer: peer.clone(),
             files: req.files,
             received: HashMap::new(),
-            created: Instant::now(),
+            last_activity: Instant::now(),
+            active: 0,
         },
     );
     Ok(Json(PrepareResponse {
@@ -641,7 +755,10 @@ async fn put_file(
 ) -> Result<Json<PutResponse>, ApiError> {
     let (desc, overwrite) = {
         let transfers = core.transfers.lock().unwrap();
-        let t = transfers.get(&tid).ok_or(ApiError::NotFound)?;
+        let t = transfers
+            .get(&tid)
+            .filter(|t| t.peer.id == peer.id)
+            .ok_or(ApiError::NotFound)?;
         let desc = t
             .files
             .iter()
@@ -668,7 +785,17 @@ async fn put_file(
     }
     let dir = core.download_dir();
     let stream = request.into_body().into_data_stream();
-    let result = receive_file(stream, &dir, &desc, overwrite).await;
+    let active = ActiveFile::start(&core, &tid);
+    // Ayrı görevde yazılır: gönderen bağlantıyı koparırsa bu istek bırakılabilir, ama görev akışın
+    // hatasını görüp yarım dosyayı siler.
+    let task_desc = desc.clone();
+    let result = tokio::spawn(async move {
+        receive_file(stream, &dir, &task_desc, overwrite).await
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("receive task failed: {e}"))
+    .and_then(|r| r);
+    drop(active);
     let received = match result {
         Ok(r) => r,
         Err(e) => {
@@ -697,26 +824,44 @@ async fn put_file(
     Ok(Json(PutResponse { sha256 }))
 }
 
+/// Aktarımın sürdüğünü `Transfer::active` ile işaretler; istek yarıda bırakılsa da düşer.
+struct ActiveFile {
+    core: Arc<Core>,
+    tid: String,
+}
+
+impl ActiveFile {
+    fn start(core: &Arc<Core>, tid: &str) -> Self {
+        let guard = Self {
+            core: core.clone(),
+            tid: tid.to_string(),
+        };
+        guard.update(|t| t.active += 1);
+        guard
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Transfer)) {
+        if let Some(t) = self.core.transfers.lock().unwrap().get_mut(&self.tid) {
+            f(t);
+            t.last_activity = Instant::now();
+        }
+    }
+}
+
+impl Drop for ActiveFile {
+    fn drop(&mut self) {
+        self.update(|t| t.active = t.active.saturating_sub(1));
+    }
+}
+
 async fn done(
     State(core): State<Arc<Core>>,
     Extension(peer): Extension<Peer>,
     Path(tid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let t = core
-        .transfers
-        .lock()
-        .unwrap()
-        .remove(&tid)
-        .ok_or(ApiError::NotFound)?;
-    let files: Vec<ReceivedFile> = t
-        .files
-        .iter()
-        .filter_map(|f| t.received.get(&f.id).cloned())
-        .collect();
+    let t = core.take_transfer(&tid, &peer).ok_or(ApiError::NotFound)?;
     // Ağ hatasında gönderen "done" ile kapanır; hiçbir dosya tamamlanmadıysa bildirim gösterilmez.
-    if !files.is_empty() {
-        core.ui.on_received(peer.display_name(), &files);
-    }
+    core.report_received(&t);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -725,12 +870,7 @@ async fn cancel(
     Extension(peer): Extension<Peer>,
     Path(tid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let t = core
-        .transfers
-        .lock()
-        .unwrap()
-        .remove(&tid)
-        .ok_or(ApiError::NotFound)?;
+    let t = core.take_transfer(&tid, &peer).ok_or(ApiError::NotFound)?;
     for f in t.received.values() {
         let _ = tokio::fs::remove_file(&f.path).await;
     }

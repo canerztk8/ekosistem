@@ -2,6 +2,7 @@
 //! Arayüz bağımsızdır; tepsi uygulaması `UiHooks` üzerinden bağlanır.
 
 pub mod client;
+pub mod devices;
 pub mod discovery;
 pub mod identity;
 pub mod pairing;
@@ -12,7 +13,8 @@ pub mod settings;
 pub mod transfer;
 pub mod util;
 
-pub use client::{Client, Declined, OutgoingFile, Pairing, SendProgress};
+pub use client::{pairing_lost, Client, Declined, OutgoingFile, Pairing, PairingLost, SendProgress};
+pub use devices::{locate, locate_paired, DeviceTable, Endpoint, Located};
 pub use discovery::{Device, Discovery, DiscoveryEvent};
 pub use identity::Identity;
 pub use pairing::Ephemeral;

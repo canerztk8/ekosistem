@@ -73,6 +73,13 @@ class ScanStoreTest {
     }
 
     @Test
+    fun longTitlesFitTheFileNameLimit() {
+        val name = ScanStore(temp.newFolder("scans")).fileNameFor("ş".repeat(400))
+        assertEquals(255, name.codePointCount(0, name.length))
+        assertTrue(name.endsWith("ş.pdf"))
+    }
+
+    @Test
     fun pathsLiveInsideTheDocumentFolder() {
         val store = ScanStore(temp.newFolder("scans"))
         assertEquals(File(store.dir("d"), "p1.jpg"), store.pageFile("d", "p1"))

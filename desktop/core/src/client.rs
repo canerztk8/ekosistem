@@ -16,6 +16,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{de::DeserializeOwned, Serialize};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,33 @@ impl std::fmt::Display for Declined {
 }
 
 impl std::error::Error for Declined {}
+
+/// Cihaz yanıt verdi ama eşleşme artık geçerli değil: karşı taraf kaydı silmiş ya da kimliğini
+/// (sertifikasını) yenilemiş. Tek çözüm yeniden eşleşmektir; arayüz bunu "Yeniden eşleş"
+/// düğmesiyle gösterir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingLost {
+    /// Sabitlenmiş bağlantıda 401: karşı taraf sırrımızı tanımıyor.
+    Forgotten,
+    /// Karşı cihazın sertifikası eşleşmedeki değil.
+    CertificateChanged,
+}
+
+impl std::fmt::Display for PairingLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Forgotten => "the other device no longer has this pairing; pair again",
+            Self::CertificateChanged => "the other device's certificate changed; pair again",
+        })
+    }
+}
+
+impl std::error::Error for PairingLost {}
+
+/// Hata, yeniden eşleşmeyi gerektiriyor mu (bağlam ile sarılmış olsa da).
+pub fn pairing_lost(e: &anyhow::Error) -> Option<PairingLost> {
+    e.downcast_ref::<PairingLost>().copied()
+}
 
 #[derive(Debug, Clone)]
 pub struct SendProgress {
@@ -108,6 +136,9 @@ pub fn guess_mime(path: &Path) -> &'static str {
 #[derive(Debug)]
 struct Verifier {
     fingerprint: Option<String>,
+    /// Sertifika beklenenden farklı çıktı. reqwest bunu genel bir bağlantı hatasına çevirdiği
+    /// için neden ayrıca burada tutulur.
+    mismatch: Arc<AtomicBool>,
 }
 
 impl Verifier {
@@ -127,6 +158,7 @@ impl ServerCertVerifier for Verifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         match &self.fingerprint {
             Some(fp) if !sha256_hex(end_entity.as_ref()).eq_ignore_ascii_case(fp) => {
+                self.mismatch.store(true, Ordering::Relaxed);
                 Err(rustls::Error::InvalidCertificate(
                     rustls::CertificateError::ApplicationVerificationFailure,
                 ))
@@ -194,6 +226,9 @@ impl Pairing {
 pub struct Client {
     http: HttpClient,
     base: String,
+    cert_mismatch: Arc<AtomicBool>,
+    /// Eşleşirken karşı tarafa bildirilen ad; yoksa kimlikteki varsayılan ad.
+    name: Option<String>,
     pub peer: Peer,
 }
 
@@ -212,20 +247,38 @@ impl Client {
 
     fn build(fingerprint: Option<String>, addr: IpAddr, port: u16) -> Result<Self> {
         crate::ensure_crypto_provider();
+        let cert_mismatch = Arc::new(AtomicBool::new(false));
         let config = rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Verifier { fingerprint }))
+            .with_custom_certificate_verifier(Arc::new(Verifier {
+                fingerprint,
+                mismatch: cert_mismatch.clone(),
+            }))
             .with_no_client_auth();
         let http = HttpClient::builder()
             .use_preconfigured_tls(config)
+            // Karşı taraf hep yerel ağdadır; sistem vekil sunucusu bağlantıyı bozar.
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(60))
             .build()?;
         Ok(Self {
             http,
             base: format!("https://{}:{port}", Self::host_for_url(addr)),
+            cert_mismatch,
+            name: None,
             peer: Peer::empty(),
         })
+    }
+
+    /// Eşleşme isteklerinde kullanıcının ayarlarda verdiği cihaz adını kullanır.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into()).filter(|n| !n.trim().is_empty());
+        self
+    }
+
+    fn my_name(&self, me: &Identity) -> String {
+        self.name.clone().unwrap_or_else(|| me.name.clone())
     }
 
     fn url(&self, path: &str) -> String {
@@ -245,11 +298,11 @@ impl Client {
         }
     }
 
-    fn friendly(e: reqwest::Error) -> anyhow::Error {
-        if e.is_connect() {
-            anyhow!(
-                "could not connect to the device (it is off, on another network, or its certificate changed): {e}"
-            )
+    fn friendly(&self, e: reqwest::Error) -> anyhow::Error {
+        if self.cert_mismatch.load(Ordering::Relaxed) {
+            anyhow!(PairingLost::CertificateChanged)
+        } else if e.is_connect() {
+            anyhow!("could not connect to the device (it is off or on another network): {e}")
         } else {
             anyhow!("{e}")
         }
@@ -268,9 +321,20 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req.send().await.map_err(Self::friendly)?;
+        let resp = req.send().await.map_err(|e| self.friendly(e))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(Self::friendly)?;
+        let text = resp.text().await.map_err(|e| self.friendly(e))?;
+        if status == StatusCode::UNAUTHORIZED {
+            match path {
+                "/v1/pair" => bail!("wrong or expired pairing code"),
+                "/v1/pair/verify" => bail!("the pairing request expired; start again"),
+                _ if !self.peer.secret.is_empty() => return Err(anyhow!(PairingLost::Forgotten)),
+                _ => {}
+            }
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            bail!("too many pairing attempts; wait ten minutes and try again");
+        }
         if status == StatusCode::CONFLICT {
             if path.ends_with("/pair/verify") {
                 bail!("the other device declined the pairing");
@@ -313,6 +377,13 @@ impl Client {
         Ok(())
     }
 
+    /// Eşleşmenin bu taraftan kaldırıldığını bildirir; karşı taraf da kaydını siler.
+    /// 0.3.0 öncesi sürümler bu uç noktayı bilmez (404); çağıran hatayı yok sayabilir.
+    pub async fn unpair(&self) -> Result<()> {
+        let _: serde_json::Value = self.call(Method::POST, "/v1/unpair", None::<&()>).await?;
+        Ok(())
+    }
+
     /// Eşleşme başlatır; karşı cihaz ekranda PIN gösterir.
     pub async fn pair_start(&self, me: &Identity) -> Result<()> {
         let _: serde_json::Value = self
@@ -321,7 +392,7 @@ impl Client {
                 "/v1/pair/start",
                 Some(&PairStartRequest {
                     id: me.id.clone(),
-                    name: me.name.clone(),
+                    name: self.my_name(me),
                     platform: crate::PLATFORM.to_string(),
                 }),
             )
@@ -338,7 +409,7 @@ impl Client {
                 "/v1/pair",
                 Some(&PairRequest {
                     id: me.id.clone(),
-                    name: me.name.clone(),
+                    name: self.my_name(me),
                     platform: crate::PLATFORM.to_string(),
                     pin: pin.trim().to_string(),
                     cert_fp: me.fingerprint.clone(),
@@ -444,8 +515,12 @@ impl Client {
                 if cancel.is_cancelled() {
                     anyhow!(Cancelled)
                 } else {
+                    let e = self.friendly(e);
+                    if pairing_lost(&e).is_some() {
+                        return e;
+                    }
                     // Dosya gönderim sırasında kaybolabilir; hata dosya adı ile bildirilir.
-                    anyhow!("'{}' could not be sent: {}", file.name, Self::friendly(e))
+                    anyhow!("'{}' could not be sent: {e}", file.name)
                 }
             })?;
         let status = resp.status();
@@ -453,9 +528,12 @@ impl Client {
             if cancel.is_cancelled() {
                 anyhow!(Cancelled)
             } else {
-                Self::friendly(e)
+                self.friendly(e)
             }
         })?;
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(anyhow!(PairingLost::Forgotten));
+        }
         if !status.is_success() {
             bail!(
                 "'{}' could not be sent ({}): {text}",
@@ -504,22 +582,23 @@ impl Client {
                 mime: f.mime.clone(),
             });
         }
-        let prep: PrepareResponse = self
-            .call(
-                Method::POST,
-                "/v1/transfer/prepare",
-                Some(&PrepareRequest {
-                    files: descs.clone(),
-                }),
-            )
-            .await?;
+        let request = PrepareRequest {
+            files: descs.clone(),
+        };
+        // Karşı taraf kullanıcıya soruyor olabilir; iptal düğmesi yanıtı beklemeden çalışmalı.
+        // İstek bırakılınca bağlantı kapanır ve karşı taraf sorusunu geri çeker.
+        let prep: PrepareResponse = tokio::select! {
+            _ = cancel.cancelled() => return Err(anyhow!(Cancelled)),
+            r = self.call(Method::POST, "/v1/transfer/prepare", Some(&request)) => r?,
+        };
         if !prep.accepted {
             return Err(anyhow!(Declined));
         }
         let tid = prep.transfer_id;
-        let result = self
-            .send_prepared(&tid, files, &descs, &cancel, on_progress)
-            .await;
+        let result = tokio::select! {
+            _ = cancel.cancelled() => Err(anyhow!(Cancelled)),
+            r = self.send_prepared(&tid, files, &descs, &cancel, on_progress) => r,
+        };
         if let Err(e) = &result {
             // Kullanıcı iptali ya da bozuk ulaşma: karşı taraftaki her şey silinir. Ağ hatası
             // (bağlantı koptu, süreç kapandı) ise tamamlanan dosyalar kalır ve "tamamlandı"
@@ -551,7 +630,7 @@ impl Client {
         cancel: &CancelFlag,
         on_progress: impl FnMut(SendProgress) + Send + 'static,
     ) -> Result<SendSummary> {
-        let total_size: u64 = descs.iter().map(|d| d.size).sum();
+        let total_size = total_size(descs);
         let mut total_sent: u64 = 0;
         // Gövde akışı 'static olmalı; bu yüzden çağrı paylaşılıp her dosya için ayrı kapanış kurulur.
         let on_progress: ProgressCallback = Arc::new(std::sync::Mutex::new(on_progress));
@@ -631,9 +710,9 @@ impl Client {
             .body(body)
             .send()
             .await
-            .map_err(Self::friendly)?;
+            .map_err(|e| self.friendly(e))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(Self::friendly)?;
+        let text = resp.text().await.map_err(|e| self.friendly(e))?;
         if !status.is_success() {
             bail!("the other device returned {}: {text}", status.as_u16());
         }

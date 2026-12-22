@@ -7,6 +7,7 @@ let timer = null;
 let lang = 'en';
 let last = null;
 let visible = false;
+let answered = null;
 
 const STRINGS = {
   en: {
@@ -54,10 +55,23 @@ function formatBytes(n) {
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function hide() { visible = false; invoke('hide_band'); }
+/** Closes the band on screen. The backend shows the next one, if any; `seq` guards against races. */
+function hide(seq = last && last.seq) {
+  // Yanıt giderken sıradaki band ekrana gelmiş olabilir; onu kapatma.
+  if (!visible || !last || last.seq !== seq) return;
+  visible = false;
+  clearTimeout(timer);
+  invoke('hide_band', { seq: last.seq });
+}
+/** Answers a question (pairing code, accept). The answer closes the band on the backend side. */
+function answer(msg, value) {
+  if (answered === msg.requestId) return;
+  answered = msg.requestId;
+  invoke('band_result', { requestId: msg.requestId, value }).catch(() => {}).then(() => hide(msg.seq));
+}
 function schedule(ms) {
   clearTimeout(timer);
-  timer = setTimeout(hide, ms);
+  timer = setTimeout(() => hide(), ms);
 }
 function button(label, cls, onClick) {
   const b = document.createElement('button');
@@ -77,7 +91,8 @@ function render(msg) {
   const close = document.createElement('button');
   close.className = 'close';
   close.textContent = '×';
-  close.addEventListener('click', hide);
+  // Sorunun × ile kapatılması da bir yanıttır: karşı taraf süre dolana dek bekletilmez.
+  close.addEventListener('click', () => (msg.requestId ? answer(msg, false) : hide(msg.seq)));
   const actions = document.createElement('div');
   actions.className = 'actions';
 
@@ -106,12 +121,11 @@ function render(msg) {
       text.className = 'text';
       text.textContent = t('verifyNote');
       actions.append(
-        button(t('verifyNo'), 'ghost', () => { invoke('band_result', { requestId: msg.requestId, value: false }); hide(); }),
-        button(t('verifyYes'), 'primary', () => { invoke('band_result', { requestId: msg.requestId, value: true }); hide(); }),
+        button(t('verifyNo'), 'ghost', () => answer(msg, false)),
+        button(t('verifyYes'), 'primary', () => answer(msg, true)),
       );
       band.append(head, code, text, actions, close);
-      // Sunucu 20 saniyede vazgeçer; bant ondan önce kapanır.
-      schedule(19000);
+      // Süre dolunca ya da karşı taraf vazgeçince arka uç bandı kendisi kapatır.
       break;
     }
     case 'accept': {
@@ -124,11 +138,10 @@ function render(msg) {
       names.className = 'names';
       names.textContent = msg.files.map((f) => f.name).join(', ');
       actions.append(
-        button(t('decline'), 'ghost', () => { invoke('band_result', { requestId: msg.requestId, value: false }); hide(); }),
-        button(t('accept'), 'primary', () => { invoke('band_result', { requestId: msg.requestId, value: true }); hide(); }),
+        button(t('decline'), 'ghost', () => answer(msg, false)),
+        button(t('accept'), 'primary', () => answer(msg, true)),
       );
       band.append(head, names, actions, close);
-      schedule(14000);
       break;
     }
     case 'received': {
@@ -180,9 +193,26 @@ function render(msg) {
       break;
     }
     default:
-      visible = false;
       hide();
+      return;
   }
+  // Uzun ad ya da metin düğmeleri pencerenin dışına itmesin.
+  invoke('band_fit', { height: Math.ceil(band.getBoundingClientRect().height) + 2 });
+}
+
+/** Yanıtı hiç gelmeyen çağrı bandı boş bırakmasın: süre dolunca undefined döner. */
+function within(ms, promise) {
+  return Promise.race([
+    Promise.resolve(promise).catch(() => undefined),
+    new Promise((r) => setTimeout(r, ms)),
+  ]);
+}
+
+/** Aynı band hem olayla hem yanıtla gelebilir; sayaç baştan başlamasın. */
+function present(msg) {
+  if (visible && last && last.seq === msg.seq) return;
+  last = msg;
+  render(msg);
 }
 
 async function main() {
@@ -192,20 +222,27 @@ async function main() {
   const tauri = window.__TAURI__;
   if (!tauri) return;
   invoke = (cmd, args) => tauri.core.invoke(cmd, args);
-  try {
-    const s = await invoke('get_settings');
-    lang = s.language || 'en';
-  } catch (e) {
-    lang = 'en';
+  // Ana pencere tam bu sırada açılıyorsa ilk çağrıların yanıtı kaybolabiliyor; bu yüzden hiçbir
+  // adım yanıtı sınırsız beklemez ve içerik gelene dek yeniden istenir.
+  for (let i = 0; i < 5; i++) {
+    const s = await within(700, invoke('get_settings'));
+    if (s) {
+      lang = s.language || 'en';
+      break;
+    }
   }
-  await tauri.event.listen('band', (e) => { last = e.payload; render(e.payload); });
-  await tauri.event.listen('language-changed', (e) => {
+  await within(700, tauri.event.listen('band', (e) => present(e.payload)));
+  await within(700, tauri.event.listen('language-changed', (e) => {
     lang = (e.payload && e.payload.language) || 'en';
     // Ekranda duran mesaj yeni dille yeniden çizilir.
     if (last && visible) render(last);
-  });
-  // Pencere ilk kez açıldığında olay kaçmış olabilir; son içeriği iste.
-  invoke('band_ready');
+  }));
+  // Pencere ilk kez açıldığında olay kaçmış olabilir; ekranda olması gereken içerik istenir.
+  for (let i = 0; i < 10 && !visible; i++) {
+    const current = await within(700, invoke('band_ready'));
+    if (current) present(current);
+    else await new Promise((r) => setTimeout(r, 200));
+  }
 }
 
 main();

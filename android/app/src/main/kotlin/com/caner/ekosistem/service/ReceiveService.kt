@@ -7,14 +7,16 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import android.os.PowerManager
+import android.os.Looper
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.EkosistemApp
+import com.caner.ekosistem.Notices
 import com.caner.ekosistem.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +25,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dosya alırken ön plan servisi: ekran kapalıyken Doze modu CPU'yu ve radyoyu uyutamaz, aktarım
@@ -32,9 +33,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class ReceiveService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
-    private val watching = AtomicBoolean(false)
+    private val main = Handler(Looper.getMainLooper())
+    private val locks by lazy { TransferLocks(this, "receive") }
+    private var watching = false
+    private var lastStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -43,10 +45,19 @@ class ReceiveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         createChannel()
-        startForegroundCompat(notification().build())
-        acquireLocks()
-        if (watching.compareAndSet(false, true)) {
+        try {
+            startForegroundCompat(notification().build())
+        } catch (e: Exception) {
+            // Sistem izin vermezse aktarım yine sürer, yalnızca Doze koruması olmaz.
+            Log.w(TAG, "ön plan servisi başlatılamadı", e)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        locks.acquire()
+        if (!watching) {
+            watching = true
             val container = (application as EkosistemApp).container
             scope.launch {
                 while (true) {
@@ -55,7 +66,11 @@ class ReceiveService : Service() {
                     delay(IDLE_MS)
                     if (container.incoming.value == null) break
                 }
-                stopSelf()
+                main.post {
+                    watching = false
+                    // Bu sırada yeni bir başlatma isteği geldiyse servis durmaz ve onu işler.
+                    stopSelf(lastStartId)
+                }
             }
         }
         return START_NOT_STICKY
@@ -68,29 +83,8 @@ class ReceiveService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
-        wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
-        wifiLock?.let { if (it.isHeld) runCatching { it.release() } }
-        wakeLock = null
-        wifiLock = null
+        locks.release()
         super.onDestroy()
-    }
-
-    private fun acquireLocks() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Ekosistem:receive").apply {
-                setReferenceCounted(false)
-                acquire(WAKELOCK_MAX_MS)
-            }
-        }
-        if (wifiLock == null) {
-            wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Ekosistem:receive")
-                ?.apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-        }
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -109,9 +103,10 @@ class ReceiveService : Service() {
     }
 
     private fun notification(): NotificationCompat.Builder = NotificationCompat.Builder(this, CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle("Ekosistem")
         .setContentText(getString(R.string.notif_receiving))
+        .setContentIntent(Notices.openApp(this))
         .setOngoing(true)
         .setAutoCancel(false)
         .setOnlyAlertOnce(true)
@@ -120,8 +115,7 @@ class ReceiveService : Service() {
         const val CHANNEL_ID = "receive"
         const val NOTIF_ID = 2
         private const val IDLE_MS = 10_000L
-        /** Doze'u yalnızca aktarım süresince engelle; unutulmuş kilide karşı 2 saat üst sınır. */
-        private const val WAKELOCK_MAX_MS = 2 * 60 * 60 * 1000L
+        private const val TAG = "Ekosistem.Receive"
 
         /** Bir aktarım başladığında çağrılır; servis zaten çalışıyorsa hiçbir şey yapmaz. Arka plandan
          *  başlatma sisteme takılırsa aktarım yine de sürer, yalnızca Doze koruması olmaz. */

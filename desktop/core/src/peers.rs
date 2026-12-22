@@ -90,9 +90,16 @@ impl PeerStore {
             .cloned()
     }
 
-    /// Ekler; aynı kimlikli kayıt varsa yenisiyle değiştirir.
-    pub fn add(&self, peer: Peer) -> Result<()> {
+    /// Ekler; aynı kimlikli kayıt varsa yenisiyle değiştirir. Yeniden eşleşmede kullanıcının
+    /// verdiği takma ad korunur.
+    pub fn add(&self, mut peer: Peer) -> Result<()> {
         let mut guard = self.peers.write().unwrap();
+        if peer.alias.is_none() {
+            peer.alias = guard
+                .iter()
+                .find(|p| p.id == peer.id)
+                .and_then(|p| p.alias.clone());
+        }
         guard.retain(|p| p.id != peer.id);
         guard.push(peer);
         self.save(&guard)

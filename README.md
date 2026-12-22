@@ -31,8 +31,8 @@ Download both files from the [Releases page](https://github.com/canerztk8/ekosis
 
 1. Connect the phone and the PC to the same Wi-Fi and keep the Ekosistem app open on the phone.
 2. **PC to phone:** in the Ekosistem window on the PC, choose files and click **Send**. Or, in File Explorer, right-click the files and choose **Send with Ekosistem** (on Windows 11 it is under **Show more options**) or **Send to → Ekosistem**; they open in the Ekosistem window, ready to send.
-3. **Phone to PC:** in any app, tap **Share → Ekosistem** and pick your computer.
-4. The first time, pair the two devices by typing the 6-digit code shown on the other screen.
+3. **Phone to PC:** in any app, tap **Share → Ekosistem** and pick your computer. Or open Ekosistem on the phone and tap **Send files** next to the computer.
+4. The first time, pair the two devices: type the 6-digit code shown on the other screen, then check that both screens show the same verification code and confirm on both. If a device shows **Pair again**, the other side no longer has the pairing; tap it and pair once more.
 5. **Text or a link:** on the PC, type or paste it under **Or send text or a link** and click **Send text** next to the phone. On the phone, use **Share → Ekosistem** in any app, or tap **Send text** at the top of the Ekosistem app.
 6. **Photo:** tap **Camera** on the phone, take the picture and tap **Send photo**. The photo is sent to the PC and is not saved on the phone.
 7. **Document:** tap **Scan document**, photograph each page (or import it from the gallery), drag the corners if they are off and pick a filter. Tap **Page done**; when all pages are scanned, give the document a name and tap **Save** or **Save & send**. The PDF stays in **My scans**, where you can open, share, rename, delete or send it later. The PDF is searchable: the text recognized on the pages can be selected and copied in any PDF reader.

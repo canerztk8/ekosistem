@@ -33,7 +33,7 @@ object Pairing {
     private const val SECRET_LABEL = "ekosistem-pair-secret-v2"
 
     /** Alıcı tarafta kullanıcının kodu onaylaması için beklenecek üst sınır. */
-    const val CONFIRM_TIMEOUT_MS = 20_000L
+    const val CONFIRM_TIMEOUT_MS = 25_000L
 
     private val secureRandom = SecureRandom()
 

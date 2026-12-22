@@ -33,7 +33,9 @@ internal class DirSink(private val part: File, private val target: File) : Recei
     override fun location(): String = target.absolutePath
 }
 
-internal class DirSinkFactory(private val dir: File) : ReceiveServer.SinkFactory {
+internal class DirSinkFactory(private val dir: File, private val free: Long? = null) : ReceiveServer.SinkFactory {
+    override fun freeBytes(): Long? = free
+
     override fun create(name: String, mime: String, size: Long): ReceiveServer.Sink {
         dir.mkdirs()
         return DirSink(File(dir, "$name.part"), File(dir, name))
@@ -47,6 +49,7 @@ internal class Recorder : ReceiveServer.Hooks {
     val received = LinkedBlockingQueue<Pair<String, List<ReceiveServer.ReceivedFile>>>()
     val clipboards = LinkedBlockingQueue<String>()
     val failed = LinkedBlockingQueue<Pair<String, String>>()
+    val unpaired = LinkedBlockingQueue<String>()
 
     /** Test, kullanıcının kodu onaylamadığı durumu simüle etmek için kapatabilir. */
     @Volatile
@@ -62,6 +65,10 @@ internal class Recorder : ReceiveServer.Hooks {
     override fun onPairVerify(peerName: String, code: String): Boolean {
         verifies.add(peerName to code)
         return confirmCodes
+    }
+
+    override fun onUnpaired(peer: Peer) {
+        unpaired.add(peer.id)
     }
 
     override fun onReceived(peerName: String, files: List<ReceiveServer.ReceivedFile>) {

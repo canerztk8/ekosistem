@@ -22,6 +22,10 @@ struct TestUi {
     codes: Mutex<Vec<(String, String)>>,
     paired: Mutex<Vec<Peer>>,
     received: Mutex<Vec<(String, Vec<ReceivedFile>)>>,
+    unpaired: Mutex<Vec<String>>,
+    /// "Kabul ediyor musunuz?" sorusu yanıtsız kalır.
+    never_answer: AtomicBool,
+    asked: AtomicBool,
 }
 
 impl TestUi {
@@ -50,11 +54,21 @@ impl UiHooks for TestUi {
     }
 
     fn ask_accept<'a>(&'a self, _peer: &'a str, _files: &'a [FileDesc]) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.accept.load(Ordering::Relaxed) })
+        Box::pin(async move {
+            self.asked.store(true, Ordering::Relaxed);
+            if self.never_answer.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            self.accept.load(Ordering::Relaxed)
+        })
     }
 
     fn on_paired(&self, peer: &Peer) {
         self.paired.lock().unwrap().push(peer.clone());
+    }
+
+    fn on_unpaired(&self, peer: &Peer) {
+        self.unpaired.lock().unwrap().push(peer.id.clone());
     }
 
     fn on_received(&self, peer_name: &str, files: &[ReceivedFile]) {
@@ -570,7 +584,7 @@ async fn verify_rejects_key_that_breaks_commitment() {
     assert!(b.ui.codes.lock().unwrap().is_empty(), "kod gösterilmeden reddedilmeli");
 }
 
-/// Bir IP 10 dakikada en fazla üç eşleşme başlatabilir; eşleşmeler tamamlansa bile sayılır.
+/// Bir IP 10 dakikada en fazla `MAX_PAIR_STARTS_PER_IP` eşleşme başlatabilir; eşleşmeler tamamlansa bile sayılır.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pair_start_is_rate_limited_per_ip() {
     let a = start_node("a", false).await;
@@ -585,7 +599,10 @@ async fn pair_start_is_rate_limited_per_ip() {
     }
     let again = Client::unpinned(localhost(), b.port).unwrap();
     let err = again.pair_start(&a.core.identity).await.unwrap_err();
-    assert!(format!("{err:#}").contains("429"), "dördüncü başlatma reddedilmeli: {err:#}");
+    assert!(
+        format!("{err:#}").contains("too many pairing attempts"),
+        "sınır aşılınca başlatma reddedilmeli: {err:#}"
+    );
 }
 
 /// Kimlik doğrulamasız uç noktaya büyük gövde belleğe alınmadan reddedilir (413). Gövde sınırın
@@ -742,4 +759,150 @@ async fn cleanup_only_touches_own_part_files() {
     a.core.cleanup_part_files().await;
     assert!(!own.exists(), "uygulamanın eski yarım dosyası silinmeli");
     assert!(browser.exists(), "başka programın .part dosyasına dokunulmamalı");
+}
+
+// ---------- Tek taraflı eşleşme: "eşleşmiş görünüyor ama göndermiyor" ----------
+
+/// Bir taraf eşleşmeyi kaldırınca diğerinin kaydı da silinir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unpairing_removes_the_record_on_both_sides() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let peer_b = pair(&a, &b).await;
+    let client = Client::pinned(&peer_b, localhost(), b.port).unwrap();
+    client.unpair().await.unwrap();
+    assert!(b.core.peers.list().is_empty());
+    assert_eq!(*b.ui.unpaired.lock().unwrap(), vec![a.core.identity.id.clone()]);
+    // Sır artık geçersiz: aynı istek yeniden eşleşmeyi gerektirir.
+    let err = client.unpair().await.unwrap_err();
+    assert_eq!(pairing_lost(&err), Some(PairingLost::Forgotten));
+}
+
+/// Karşı taraf kaydı silmişse bu taraf bunu gönderimden önce fark eder; yeniden eşleşince düzelir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_sided_pairing_is_detected_and_repaired() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let me = a.core.identity.id.clone();
+    let peer_b = pair(&a, &b).await;
+    a.core.save_peer(peer_b.clone()).unwrap();
+    a.core.peers.rename(&peer_b.id, "Salon").unwrap();
+    let at = [(localhost(), b.port)];
+    assert_eq!(locate_paired(&peer_b, &me, &at).await, Located::Ready(at[0]));
+
+    b.core.remove_peer(&me).unwrap();
+    assert_eq!(
+        locate_paired(&peer_b, &me, &at).await,
+        Located::PairingLost(PairingLost::Forgotten)
+    );
+    let src = a._tmp.path().join("src");
+    let files: Vec<OutgoingFile> = write_files(&src).await.iter().map(|p| OutgoingFile::new(p)).collect();
+    let err = Client::pinned(&peer_b, localhost(), b.port)
+        .unwrap()
+        .send_files(&files, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(pairing_lost(&err), Some(PairingLost::Forgotten));
+    a.core.set_needs_pairing(&peer_b.id, true);
+    assert!(a.core.needs_pairing(&peer_b.id));
+
+    b.ui.pins.lock().unwrap().clear();
+    let again = pair(&a, &b).await;
+    a.core.save_peer(again.clone()).unwrap();
+    assert!(!a.core.needs_pairing(&again.id));
+    assert_eq!(a.core.peers.get(&again.id).unwrap().display_name(), "Salon", "takma ad korunmalı");
+    assert_eq!(locate_paired(&again, &me, &at).await, Located::Ready(at[0]));
+}
+
+/// Kimliği aynı kalıp sertifikası değişen cihaz "yeniden eşleş" ister; aynı adresteki başka bir
+/// cihaz ise yalnızca "bulunamadı" sayılır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_certificate_is_told_apart_from_another_device() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let me = a.core.identity.id.clone();
+    let mut peer_b = pair(&a, &b).await;
+    peer_b.fingerprint = "00".repeat(32);
+    let at = [(localhost(), b.port)];
+    assert_eq!(
+        locate_paired(&peer_b, &me, &at).await,
+        Located::PairingLost(PairingLost::CertificateChanged)
+    );
+    peer_b.id = "baska-cihaz".into();
+    assert_eq!(locate_paired(&peer_b, &me, &at).await, Located::NotFound);
+    assert_eq!(locate(&b.core.identity.id, &me, &at).await, Some(at[0]));
+}
+
+/// Hatalı PIN anlaşılır bir hata verir (ham HTTP kodu değil).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_pin_has_a_readable_error() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let initiator = Client::unpinned(localhost(), b.port).unwrap();
+    initiator.pair_start(&a.core.identity).await.unwrap();
+    let pin = b.ui.pins.lock().unwrap().last().unwrap().1.clone();
+    let wrong = if pin == "000000" { "111111" } else { "000000" };
+    let err = initiator
+        .pair(&a.core.identity, wrong, &mut Pairing::generate().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(format!("{err:#}"), "wrong or expired pairing code");
+}
+
+/// Kullanıcı, karşı taraf soruyu yanıtlamadan da gönderimi iptal edebilir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_works_while_the_other_side_is_being_asked() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", true).await;
+    let peer_b = pair(&a, &b).await;
+    b.ui.never_answer.store(true, Ordering::Relaxed);
+    let client = Client::pinned(&peer_b, localhost(), b.port).unwrap();
+    let src = a._tmp.path().join("src");
+    let files: Vec<OutgoingFile> = write_files(&src).await.iter().map(|p| OutgoingFile::new(p)).collect();
+    let cancel = CancelFlag::default();
+    let flag = cancel.clone();
+    let ui = b.ui.clone();
+    tokio::spawn(async move {
+        while !ui.asked.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        flag.cancel();
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.send_files_cancellable(&files, cancel, |_| {}),
+    )
+    .await
+    .expect("iptal yanıtı beklememeli");
+    assert!(result.unwrap_err().downcast_ref::<Cancelled>().is_some());
+}
+
+/// Eşleşmiş bir cihaz başka bir cihazın aktarımına dokunamaz.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfers_belong_to_the_device_that_started_them() {
+    let a = start_node("a", false).await;
+    let b = start_node("b", false).await;
+    let c = start_node("c", false).await;
+    let from_a = Client::pinned(&pair(&a, &b).await, localhost(), b.port).unwrap();
+    b.ui.pins.lock().unwrap().clear();
+    let from_c = Client::pinned(&pair(&c, &b).await, localhost(), b.port).unwrap();
+    let prep = from_a
+        .call_json(
+            reqwest::Method::POST,
+            "/v1/transfer/prepare",
+            Some(&serde_json::json!({ "files": [{
+                "id": "f0", "name": "a.txt", "size": 3, "mime": "text/plain" }] })),
+        )
+        .await
+        .unwrap();
+    let tid = prep["transferId"].as_str().unwrap().to_string();
+    let file = format!("/v1/transfer/{tid}/files/f0");
+    assert!(from_c.put_raw(&file, b"abc".to_vec()).await.is_err());
+    assert!(from_c.cancel(&tid).await.is_err());
+    from_a.put_raw(&file, b"abc".to_vec()).await.unwrap();
+    from_a
+        .call_json(reqwest::Method::POST, &format!("/v1/transfer/{tid}/done"), None)
+        .await
+        .unwrap();
+    assert_eq!(b.ui.received.lock().unwrap().len(), 1);
 }

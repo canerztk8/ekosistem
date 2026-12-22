@@ -54,6 +54,19 @@ class Sender(
     /** Karşı taraf aktarımı reddetti (HTTP 409). */
     class Declined : IOException("the other device declined the transfer")
 
+    /** Boştaki bağlantıyı kapatır; gönderici yine de kullanılabilir. */
+    fun close() = http.connectionPool.evictAll()
+
+    /** Eşleşmenin karşı tarafta hâlâ geçerli olduğunu doğrular. */
+    fun health() {
+        call("GET", "/v1/health")
+    }
+
+    /** Karşı cihazdaki kaydı da siler; eski sürümler bu uç noktayı tanımaz (404). */
+    fun unpair() {
+        call("POST", "/v1/unpair")
+    }
+
     val isCancelled: Boolean get() = cancelled
 
     /** Aborts the request in progress; subsequent requests fail immediately. */
@@ -138,7 +151,7 @@ class Sender(
      * listeler; %99'da kopan aktarım geri kalanı kaybetmesin.
      */
     fun send(files: List<Outgoing>, onProgress: (SendProgress) -> Unit = {}): SendSummary {
-        if (files.isEmpty()) throw SenderException("no files to send")
+        if (files.isEmpty()) throw SenderException("no files to send", kind = SendError.NOTHING_TO_SEND)
         val descs = JSONArray()
         files.forEachIndexed { i, f ->
             descs.put(
@@ -148,7 +161,7 @@ class Sender(
         val prep = call("POST", "/v1/transfer/prepare", JSONObject().put("files", descs))
         if (!prep.optBoolean("accepted", false)) throw Declined()
         val tid = prep.getString("transferId")
-        val totalSize = files.sumOf { it.size }
+        val totalSize = Protocol.totalSize(files.map { it.size })
         var base = 0L
         try {
             files.forEachIndexed { i, f ->
@@ -161,14 +174,17 @@ class Sender(
                     remote = again.first
                     mine = again.second
                     if (!remote.equals(mine, ignoreCase = true)) {
-                        throw SenderException("'${f.name}' arrived corrupted on the other device; the transfer was cancelled")
+                        throw SenderException(
+                            "'${f.name}' arrived corrupted on the other device; the transfer was cancelled",
+                            kind = SendError.CORRUPTED,
+                        )
                     }
                 }
                 base += f.size
             }
             call("POST", "/v1/transfer/$tid/done")
         } catch (e: Exception) {
-            val discard = e is Cancelled || e is Declined || e.message?.contains("arrived corrupted") == true
+            val discard = cancelled || e is Declined || (e is SenderException && e.kind == SendError.CORRUPTED)
             runCatching { if (discard) cancelRemote(tid) else finishRemote(tid) }
             throw if (cancelled) Cancelled() else e
         }
@@ -191,19 +207,26 @@ class Sender(
             override fun contentLength(): Long = file.size
             override fun isOneShot(): Boolean = true
             override fun writeTo(sink: BufferedSink) {
-                file.open().use { input ->
+                val source = try {
+                    file.open()
+                } catch (e: Exception) {
+                    throw SenderException("could not open '${file.name}'", 0, e, SendError.FILE_UNREADABLE)
+                }
+                source.use { input ->
                     val buf = ByteArray(256 * 1024)
                     while (true) {
                         if (cancelled) throw Cancelled()
                         val n = input.read(buf)
                         if (n < 0) break
                         if (n == 0) continue
+                        if (sent + n > file.size) throw fileChanged(file)
                         sink.write(buf, 0, n)
                         digest.update(buf, 0, n)
                         sent += n
                         report(sent)
                     }
                 }
+                if (sent != file.size) throw fileChanged(file)
             }
         }
         val request = Request.Builder()
@@ -214,6 +237,10 @@ class Sender(
         val text = execute(request)
         return JSONObject(text).getString("sha256") to Util.hex(digest.digest())
     }
+
+    /** Bildirilen boyut ile okunan boyut uyuşmadı (dosya bu sırada yazılıyor ya da sağlayıcı yanlış boyut verdi). */
+    private fun fileChanged(file: Outgoing) =
+        SenderException("'${file.name}' changed while it was being sent", kind = SendError.FILE_CHANGED)
 
     private fun call(method: String, path: String, body: JSONObject? = null): JSONObject {
         checkCancelled()
@@ -241,27 +268,30 @@ class Sender(
             call.execute().use { response ->
                 val text = response.body?.string() ?: ""
                 if (response.code == 409) throw Declined()
-                if (!response.isSuccessful) {
-                    throw SenderException("the other device returned ${response.code}: ${text.take(200)}", response.code)
-                }
+                if (!response.isSuccessful) throw httpError(response.code, text)
                 return text
             }
-        } catch (e: SenderException) {
-            if (cancelled) throw Cancelled()
-            // Protokol sürümü ve disk alanı hataları kullanıcıya doğrudan anlatılır.
-            if (e.message?.contains("\"updateRequired\"") == true) {
-                throw SenderException("the other device runs an older Ekosistem; update it to pair", e.status, e)
-            }
-            if (e.message?.contains("\"insufficientStorage\"") == true) {
-                throw SenderException("not enough free space on the other device", e.status, e)
-            }
-            throw e
         } catch (e: IOException) {
             if (cancelled) throw Cancelled()
+            if ((http.x509TrustManager as? PinnedTrustManager)?.mismatch == true) {
+                throw SenderException("the device certificate changed; pair again", 0, e, SendError.CERT_CHANGED)
+            }
             throw e
         } finally {
             if (current === call) current = null
         }
+    }
+
+    /** Kullanıcıya doğrudan anlatılabilen yanıtlar türüyle işaretlenir; arayüz metni bu türe göre seçer. */
+    private fun httpError(status: Int, body: String): SenderException {
+        val kind = when {
+            body.contains("\"updateRequired\"") -> SendError.UPDATE_REQUIRED
+            body.contains("\"insufficientStorage\"") -> SendError.NO_SPACE
+            status == 401 && secret != null -> SendError.PAIRING_LOST
+            status == 429 -> SendError.TOO_MANY_REQUESTS
+            else -> SendError.OTHER
+        }
+        return SenderException("the other device returned $status: ${body.take(200)}", status, kind = kind)
     }
 
     /** Asks the receiver to delete the transfer; runs even after [cancel]. */
@@ -287,7 +317,31 @@ class Sender(
     }
 }
 
-class SenderException(message: String, val status: Int = 0, cause: Throwable? = null) : IOException(message, cause)
+enum class SendError {
+    OTHER,
+    /** Karşı cihaz bu telefonu artık tanımıyor (401). */
+    PAIRING_LOST,
+    /** Karşı cihazın sertifikası eşleşmedeki değil. */
+    CERT_CHANGED,
+    UNREACHABLE,
+    UPDATE_REQUIRED,
+    NO_SPACE,
+    TOO_MANY_REQUESTS,
+    CORRUPTED,
+    FILE_UNREADABLE,
+    FILE_CHANGED,
+    NOTHING_TO_SEND,
+}
+
+class SenderException(
+    message: String,
+    val status: Int = 0,
+    cause: Throwable? = null,
+    val kind: SendError = SendError.OTHER,
+) : IOException(message, cause) {
+    /** Yeniden eşleşmeden düzelmeyecek hata. */
+    val needsPairing: Boolean get() = kind == SendError.PAIRING_LOST || kind == SendError.CERT_CHANGED
+}
 
 class Outgoing(val name: String, val size: Long, val mime: String, val open: () -> InputStream)
 

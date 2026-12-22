@@ -223,11 +223,12 @@ impl Discovery {
 
         // --- mDNS kaydı ve taraması ---
         let daemon = ServiceDaemon::new()?;
+        let version = PROTOCOL_VERSION.to_string();
         let props: &[(&str, &str)] = &[
             ("id", identity.id.as_str()),
             ("name", me_name),
             ("platform", crate::PLATFORM),
-            ("version", "1"),
+            ("version", version.as_str()),
         ];
         let instance = format!("{}-{}", sanitize_instance(me_name), short);
         let host = format!("{short}.local.");
@@ -261,13 +262,7 @@ impl Discovery {
                         }
                         let platform = known_platform(info.get_property_val_str("platform").unwrap_or(""));
                         let addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
-                        let instance_name = info
-                            .get_fullname()
-                            .split('.')
-                            .next()
-                            .unwrap_or("")
-                            .to_string();
-                        by_instance.insert(instance_name, id.to_string());
+                        by_instance.insert(info.get_fullname().to_string(), id.to_string());
                         let _ = tx_mdns
                             .send(DiscoveryEvent::Found(Device {
                                 id: id.to_string(),
@@ -280,9 +275,12 @@ impl Discovery {
                             .await;
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) => {
-                        let instance_name = fullname.split('.').next().unwrap_or("").to_string();
-                        if let Some(id) = by_instance.remove(&instance_name) {
-                            let _ = tx_mdns.send(DiscoveryEvent::Lost(id)).await;
+                        // Cihazın adı değişince eski kayıt "gitti", yenisi "geldi" olur; aynı
+                        // cihazın başka canlı kaydı varken cihaz listeden düşmemeli.
+                        if let Some(id) = by_instance.remove(&fullname) {
+                            if !by_instance.values().any(|v| *v == id) {
+                                let _ = tx_mdns.send(DiscoveryEvent::Lost(id)).await;
+                            }
                         }
                     }
                     _ => {}
@@ -332,7 +330,6 @@ impl Discovery {
             https_port,
         );
         let (udp_tx, wake_to) = (udp.clone(), wake_addr);
-        let targets = broadcast_targets(bound_udp_port);
         let mut shut = shutdown_rx;
         tokio::spawn(async move {
             loop {
@@ -343,6 +340,8 @@ impl Discovery {
                     }
                 }
                 let hello = UdpHello::new(&me_tx, &me_name_tx, crate::PLATFORM, port_tx, false);
+                // Her turda yeniden hesaplanır: Wi-Fi değişince yayın adresi de değişir.
+                let targets = broadcast_targets(bound_udp_port);
                 dispatch(&cmd_tx_ann, &udp_tx, wake_to, &targets, hello_body(&hello));
                 tokio::select! {
                     _ = shut.changed() => break,

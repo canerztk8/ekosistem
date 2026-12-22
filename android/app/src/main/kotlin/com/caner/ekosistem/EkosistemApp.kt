@@ -8,30 +8,49 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.net.nsd.NsdManager
 import com.caner.ekosistem.core.Device
+import com.caner.ekosistem.core.DeviceTable
+import com.caner.ekosistem.core.Discovery
+import com.caner.ekosistem.core.Endpoint
 import com.caner.ekosistem.core.Https
 import com.caner.ekosistem.core.Identity
+import com.caner.ekosistem.core.Located
+import com.caner.ekosistem.core.Locator
 import com.caner.ekosistem.core.MediaStoreSink
 import com.caner.ekosistem.core.MediaStoreSinkFactory
+import com.caner.ekosistem.core.PairResult
 import com.caner.ekosistem.core.Pairing
 import com.caner.ekosistem.core.Peer
 import com.caner.ekosistem.core.PeerStore
 import com.caner.ekosistem.core.Protocol
 import com.caner.ekosistem.core.ReceiveServer
 import com.caner.ekosistem.core.scan.ScanStore
+import com.caner.ekosistem.core.SendError
 import com.caner.ekosistem.core.Sender
+import com.caner.ekosistem.core.SenderException
 import com.caner.ekosistem.core.Util
 import com.caner.ekosistem.service.ListenService
 import com.caner.ekosistem.service.ReceiveService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.net.InetAddress
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class EkosistemApp : Application() {
     val container: Container by lazy { Container(this) }
@@ -97,6 +116,8 @@ class Container(private val app: Application) {
         appScope.launch(Dispatchers.IO) {
             runCatching { MediaStoreSink.deleteOrphans(app.contentResolver) }
             runCatching { scans.cleanupOrphans() }
+            // Yarıda kalan gönderimlerin ve çekimlerin önbellekteki kopyaları.
+            runCatching { cleanCache() }
         }
         if (identity.regenerated) {
             appScope.launch { _message.value = strings.getString(R.string.identity_regenerated) }
@@ -118,11 +139,15 @@ class Container(private val app: Application) {
     private val _pairVerify = MutableStateFlow<PairVerifyRequest?>(null)
     val pairVerify: StateFlow<PairVerifyRequest?> = _pairVerify
 
-    /** Doğrulama sorusunun yanıtı; sunucu iş parçacığı burada (en fazla 20 saniye) bekler. */
-    private var pairVerifyAnswer: CountDownLatch? = null
+    /** Doğrulama sorusunun yanıtı; sunucu iş parçacığı burada (en fazla 25 saniye) bekler. */
+    private class PairAnswer {
+        val latch = CountDownLatch(1)
 
-    @Volatile
-    private var pairVerifyResult = false
+        @Volatile
+        var confirmed = false
+    }
+
+    private val pairAnswer = AtomicReference<PairAnswer?>(null)
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
@@ -136,10 +161,14 @@ class Container(private val app: Application) {
     private val _devices = MutableStateFlow<List<Device>>(emptyList())
     val devices: StateFlow<List<Device>> = _devices
 
-    private val _peersVersion = MutableStateFlow(0)
-    val peersVersion: StateFlow<Int> = _peersVersion
+    /** Karşı tarafta artık geçerli olmayan eşleşmeler; bellekte tutulur, her bağlantıda yeniden belirlenir. */
+    private val lostPairings: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val table = DeviceTable()
+    private val locator by lazy { Locator(identity.id) { LanNetwork.socketsFor(app, it) } }
 
     private var server: ReceiveServer? = null
+    private var registration: NsdManager.RegistrationListener? = null
+    private var discovery: Discovery? = null
 
     /** Seçili dile göre metinler (servis ve kanca mesajları için). */
     private val strings: Context get() = AppLocale.localized(app)
@@ -149,11 +178,19 @@ class Container(private val app: Application) {
 
     fun deviceName(): String =
         prefs.getString(KEY_NAME, null)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: (Build.MODEL ?: "Android").take(32)
+            ?: Protocol.boundedName(Build.MODEL ?: "Android")
 
+    /** Yeni ad hemen geçerli olur: duyurular yenilenir, eşleşmiş cihazlar bir sonraki bağlantıda görür. */
     fun setDeviceName(name: String) {
-        val cleaned = name.trim().take(32)
+        if (name.isBlank()) return
+        val cleaned = Protocol.boundedName(name)
         prefs.edit().putString(KEY_NAME, cleaned).apply()
+        identity.name = cleaned
+        if (server != null) {
+            unregisterService()
+            registerService()
+        }
+        discovery?.announceNow()
         _message.value = strings.getString(R.string.device_name_saved)
     }
 
@@ -189,64 +226,269 @@ class Container(private val app: Application) {
         prefs.edit().putLong(KEY_LAST_UPDATE_CHECK, System.currentTimeMillis()).apply()
     }
 
-    // ---- alıcı (yalnızca ekran açıkken; "Arka planda al" açıkken her zaman) ----
+    // ---- ekranlar: alıcı ve keşif ----
 
-    /** Ana ekran görünür mü: servis kapanırken alıcıyı kim kapatacak buna göre seçilir. */
+    /** Görünen etkinlik sayısı; alıcı ve keşif bütün ekranlar için ortaktır. */
     private var screens = 0
+    private var stopJob: Job? = null
+    private var monitorJob: Job? = null
+    private val monitorWake = Channel<Unit>(Channel.CONFLATED)
 
-    fun screenShown() {
-        screens += 1
-    }
-
-    fun screenHidden() {
-        screens -= 1
-    }
+    /** Mesaj şeridi ana ekrandadır; başka bir ekran açıkken olaylar sistem bildirimiyle de haber verilir. */
+    var mainScreenVisible = false
 
     val screenVisible: Boolean get() = screens > 0
 
+    /** Etkinlik görünür oldu (`onStart`). Ekranlar arası geçişte ve dönmede hiçbir şey yeniden kurulmaz. */
+    fun screenShown() {
+        screens += 1
+        stopJob?.cancel()
+        stopJob = null
+        startReceiver()
+        // "Arka planda al" açık ama servis telefon ya da sistem tarafından durdurulmuşsa yeniden başlat.
+        if (backgroundReceiving() && !ListenService.running) ListenService.start(app)
+        startDiscovery()
+        if (monitorJob?.isActive != true) monitorJob = appScope.launch(Dispatchers.IO) { monitorPeers() }
+        monitorWake.trySend(Unit)
+    }
+
+    /**
+     * Etkinlik gizlendi (`onStop`). Son ekransa kısa bir aradan sonra keşif durur; "Arka planda al"
+     * kapalıysa alıcı da kapanır. Dosya alınıyorsa aktarımın bitmesi beklenir. İş etkinliğe değil
+     * uygulamaya bağlıdır: geri tuşuyla çıkılınca ya da ekran dönünce de doğru işler.
+     */
+    fun screenHidden() {
+        screens -= 1
+        if (screens > 0) return
+        monitorJob?.cancel()
+        monitorJob = null
+        stopJob = appScope.launch {
+            delay(LINGER_MS)
+            stopDiscovery()
+            if (!ListenService.running) {
+                withTimeoutOrNull(RECEIVE_WAIT_MS) { _incoming.first { it == null } }
+                if (!ListenService.running) stopReceiver()
+            }
+        }
+    }
+
+    /** Dinleme servisi durdu: alıcıyı kullanan bir ekran ya da süren bir kapanış yoksa alıcı kapatılır. */
+    fun listenServiceStopped() {
+        if (screens == 0 && stopJob?.isActive != true) stopReceiver()
+    }
+
     /** Alıcıyı başlatır; zaten çalışıyorsa ya da başarılıysa true, başlatılamazsa false. */
     fun startReceiver(): Boolean {
-        if (server != null) return true
+        if (server?.isAlive == true) return true
+        closeServer()
         return try {
             server = ReceiveServer.start(identity, peers, MediaStoreSinkFactory(app.contentResolver), hooks)
             _receiver.value = ReceiverState.On(receivePort)
+            unregisterService()
+            registerService()
             true
         } catch (e: Exception) {
+            _receiver.value = ReceiverState.Off
             _message.value = strings.getString(R.string.receiver_failed, e.message ?: "")
             false
         }
     }
 
-    fun stopReceiver() {
-        server?.stop()
-        server = null
+    private fun stopReceiver() {
+        unregisterService()
+        closeServer()
         _receiver.value = ReceiverState.Off
         _incoming.value = null
     }
 
-    private val hooks = object : ReceiveServer.Hooks {
-        override fun onPairRequest(peerName: String, pin: String) {
-            main.post { _pairRequest.value = PairRequest(peerName, pin, System.currentTimeMillis()) }
+    /** Açık TLS bağlantılarını kapatmak ağa yazar; ana iş parçacığında yapılamaz. */
+    private fun closeServer() {
+        val old = server ?: return
+        server = null
+        appScope.launch(Dispatchers.IO) { runCatching { old.stop() } }
+    }
+
+    /** mDNS kaydı alıcıyla birlikte yaşar; tek sahibi olduğu için ekran ve servis onu birbirinden düşüremez. */
+    private fun registerService() {
+        registration = Discovery.registerNsd(app, identity, receivePort)
+    }
+
+    private fun unregisterService() {
+        Discovery.unregisterNsd(app, registration)
+        registration = null
+    }
+
+    /** Testler gerçek ağa duyuru yapmasın diye kapatır. */
+    internal var discoveryEnabled = true
+
+    private fun startDiscovery() {
+        if (discovery != null || !discoveryEnabled) return
+        restoreEndpoints()
+        discovery = Discovery(app, identity, { receivePort }, discoveryListener).also { it.start() }
+        refreshDevices()
+    }
+
+    private fun stopDiscovery() {
+        discovery?.stop()
+        discovery = null
+        table.allOffline()
+        refreshDevices()
+    }
+
+    private val discoveryListener = object : Discovery.Listener {
+        override fun onSeen(id: String, name: String, platform: String, at: List<Endpoint>, viaMdns: Boolean) {
+            if (table.seen(id, name, platform, at, viaMdns)) {
+                refreshDevices()
+                // Yeni görünen eşleşmiş cihazın eşleşmeyi hâlâ tanıdığı hemen denetlenir.
+                if (peers.get(id) != null) monitorWake.trySend(Unit)
+            }
         }
 
-        /** Sunucu iş parçacığını kullanıcı yanıtlayana kadar (en fazla 20 saniye) bekletir. */
+        override fun onLost(id: String) {
+            if (table.lost(id)) refreshDevices()
+        }
+
+        override fun onNetworkChanged() {
+            table.allOffline()
+            refreshDevices()
+            monitorWake.trySend(Unit)
+        }
+    }
+
+    // ---- cihazlara ulaşma ----
+
+    /**
+     * Eşleşmiş cihazları ekran açıkken aralıklarla yoklar: hangileri çevrimiçi ve eşleşmeyi hâlâ
+     * tanıyor mu. Böylece "Eşleşmiş" görünen ama gönderimi reddedecek cihaz gönderimden önce anlaşılır.
+     */
+    private suspend fun monitorPeers() {
+        while (true) {
+            // Aktarım sürerken ağ doludur; yavaş yanıt "çevrimdışı" sanılmasın.
+            if (_upload.value !is UploadState.Running && _incoming.value == null) {
+                probeStaticAddresses()
+                peers.all().forEach { peer ->
+                    if (candidates(peer.id).isNotEmpty()) runCatching { locatePeer(peer) }
+                }
+            }
+            refreshDevices()
+            withTimeoutOrNull(MONITOR_PERIOD_MS) { monitorWake.receive() }
+            delay(MONITOR_MIN_GAP_MS)
+        }
+    }
+
+    /** Listedeki "Yenile": cihazlar yeniden duyurulur ve yoklanır. */
+    fun refreshNow() {
+        discovery?.announceNow()
+        monitorWake.trySend(Unit)
+    }
+
+    private fun candidates(id: String): List<Endpoint> = (table.candidates(id) + staticEndpoints()).distinct()
+
+    private fun locatePeer(peer: Peer): Located {
+        val found = locator.locatePaired(peer, candidates(peer.id))
+        // Yoklama sürerken eşleşme kaldırılmış ya da yenilenmiş olabilir; eski kaydın sonucu geçersizdir.
+        if (peers.get(peer.id)?.secret != peer.secret) return found
+        when (found) {
+            is Located.Ready -> {
+                table.reached(peer, found.at)
+                rememberEndpoint(peer.id, found.at)
+                setNeedsPairing(peer.id, false)
+            }
+            Located.PairingLost -> setNeedsPairing(peer.id, true)
+            Located.NotFound -> table.unreachable(peer.id)
+        }
+        refreshDevices()
+        return found
+    }
+
+    /**
+     * Eşleşmiş cihaza bağlanan gönderici: bilinen adresler yoklanır ve yanıt veren kullanılır.
+     * Bloke eder. Ulaşılamazsa ya da eşleşme geçersizse nedeni belli bir [SenderException] fırlatır.
+     */
+    fun connect(deviceId: String): Sender {
+        val peer = peers.get(deviceId)
+            ?: throw SenderException("the device is not paired", kind = SendError.PAIRING_LOST)
+        return when (val found = locatePeer(peer)) {
+            is Located.Ready -> {
+                val client = Https.newClient(peer.fingerprint, sockets = LanNetwork.socketsFor(app, found.at.host))
+                Sender(client, found.at.host, found.at.port, peer.secret)
+            }
+            Located.PairingLost -> throw SenderException("the device no longer knows this phone", kind = SendError.PAIRING_LOST)
+            Located.NotFound -> throw unreachable()
+        }
+    }
+
+    /** Eşleşme adımları için gönderici: sertifika henüz bilinmez, eski kayda da güvenilmez. Bloke eder. */
+    fun connectForPairing(deviceId: String): Sender {
+        val at = locator.locate(deviceId, candidates(deviceId)) ?: throw unreachable()
+        return Sender(Https.newPairingClient(sockets = LanNetwork.socketsFor(app, at.host)), at.host, at.port, null)
+    }
+
+    private fun unreachable() = SenderException("could not reach the device", kind = SendError.UNREACHABLE)
+
+    /** Gönderim hatası eşleşmenin geçersiz olduğunu gösteriyorsa cihaz listede işaretlenir. */
+    fun noteFailure(deviceId: String, e: Throwable) {
+        if (e is SenderException && e.needsPairing) setNeedsPairing(deviceId, true)
+    }
+
+    private fun setNeedsPairing(id: String, lost: Boolean) {
+        val changed = if (lost) peers.get(id) != null && lostPairings.add(id) else lostPairings.remove(id)
+        if (changed) refreshDevices()
+    }
+
+    private fun rememberEndpoint(id: String, at: Endpoint) {
+        val text = at.toString()
+        if ('%' !in text && prefs.getString(KEY_ENDPOINT + id, null) != text) {
+            prefs.edit().putString(KEY_ENDPOINT + id, text).apply()
+        }
+    }
+
+    /** Son bilinen adres: yayın duyurularını engelleyen ağlarda da cihaz bulunabilsin. */
+    private fun restoreEndpoints() = peers.all().forEach { peer ->
+        val (host, port) = prefs.getString(KEY_ENDPOINT + peer.id, null)?.let(Endpoint::parse) ?: return@forEach
+        // Kayıt yalnızca sayısal adres içerir; ad çözümlemesi yapılmaz.
+        runCatching { table.hint(peer.id, Endpoint(InetAddress.getByName(host), port)) }
+    }
+
+    private val hooks = object : ReceiveServer.Hooks {
+        override fun onPairRequest(peerName: String, pin: String) {
+            main.post {
+                _pairRequest.value = PairRequest(peerName, pin, System.currentTimeMillis())
+                if (!screenVisible) Notices.pairing(strings, strings.getString(R.string.notif_pair_request, peerName, pin))
+            }
+        }
+
+        /** Sunucu iş parçacığını kullanıcı yanıtlayana kadar (en fazla 25 saniye) bekletir. */
         override fun onPairVerify(peerName: String, code: String): Boolean {
-            val latch = CountDownLatch(1)
-            pairVerifyResult = false
-            pairVerifyAnswer = latch
-            main.post { _pairVerify.value = PairVerifyRequest(peerName, code, System.currentTimeMillis()) }
-            val answered = runCatching { latch.await(Pairing.CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-            main.post { _pairVerify.value = null }
-            pairVerifyAnswer = null
-            return answered && pairVerifyResult
+            val answer = PairAnswer()
+            // Aynı anda tek soru sorulabilir; ikincisi öncekinin yanıtını üstüne almasın.
+            if (!pairAnswer.compareAndSet(null, answer)) return false
+            main.post {
+                _pairRequest.value = null
+                _pairVerify.value = PairVerifyRequest(peerName, code, System.currentTimeMillis())
+                if (!screenVisible) Notices.pairing(strings, strings.getString(R.string.notif_pair_verify, peerName))
+            }
+            runCatching { answer.latch.await(Pairing.CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+            pairAnswer.set(null)
+            main.post {
+                _pairVerify.value = null
+                Notices.cancelPairing(app)
+            }
+            return answer.confirmed
         }
 
         override fun onPaired(peer: Peer) {
-            main.post {
-                _peersVersion.value += 1
-                _message.value = strings.getString(R.string.paired_with, peer.displayName)
-            }
+            lostPairings.remove(peer.id)
+            refreshDevices()
+            main.post { showMessage(strings.getString(R.string.paired_with, peer.displayName)) }
         }
+
+        override fun onUnpaired(peer: Peer) {
+            forget(peer.id)
+            main.post { showMessage(strings.getString(R.string.unpaired_by, peer.displayName)) }
+        }
+
+        override fun onAuthenticated(peer: Peer) = setNeedsPairing(peer.id, false)
 
         override fun onReceived(peerName: String, files: List<ReceiveServer.ReceivedFile>) {
             val at = System.currentTimeMillis()
@@ -260,7 +502,7 @@ class Container(private val app: Application) {
                 }
                 _message.value = text
                 // Ekran kapalıyken mesaj şeridini kimse görmez; dosyanın indiği sistem bildirimiyle haber verilir.
-                if (!screenVisible) Notices.received(strings, text)
+                if (!mainScreenVisible) Notices.received(strings, text)
             }
         }
 
@@ -279,26 +521,48 @@ class Container(private val app: Application) {
                 val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("Ekosistem", text))
                 _clipboard.value = notice
-                if (!screenVisible) {
+                if (!mainScreenVisible) {
                     Notices.clipboard(strings, strings.getString(R.string.clipboard_received, notice.peerName))
                 }
             }
         }
 
         override fun onProgress(peerName: String, fileName: String, received: Long, size: Long) {
+            lastProgress = System.currentTimeMillis()
             val current = _incoming.value
             val isNew = current == null || current.fileName != fileName || current.peerName != peerName
             _incoming.value = if (!isNew) current.copy(received = received) else Incoming(peerName, fileName, received, size)
             // İlk veri geldi: ekran kapansa bile (Doze) aktarım sürsün diye ön plan servisi başlatılır.
             // Arka planda dinleme servisi çalışıyorsa kilitleri zaten o tutar; ikinci bir servise gerek yok.
             if (isNew && !ListenService.running) ReceiveService.start(app)
+            if (current == null) watchIncoming()
+        }
+    }
+
+    @Volatile
+    private var lastProgress = 0L
+    private var incomingWatch: Job? = null
+
+    /**
+     * Gönderen iki dosya arasında kaybolursa hiçbir olay gelmez; gösterge ve uyanıklık kilitleri açık
+     * kalmasın diye uzun sessizlikte temizlenir. Süre, sunucunun kopuk bağlantıyı fark ettiği süreden uzundur.
+     */
+    private fun watchIncoming() = main.post {
+        if (incomingWatch?.isActive == true) return@post
+        incomingWatch = appScope.launch {
+            while (_incoming.value != null) {
+                delay(INCOMING_CHECK_MS)
+                if (System.currentTimeMillis() - lastProgress > INCOMING_IDLE_MS) _incoming.value = null
+            }
         }
     }
 
     /** Doğrulama kodu sorusunun yanıtı (Evet/Hayır). */
     fun answerPairVerify(confirmed: Boolean) {
-        pairVerifyResult = confirmed
-        pairVerifyAnswer?.countDown()
+        pairAnswer.get()?.let {
+            it.confirmed = confirmed
+            it.latch.countDown()
+        }
         _pairVerify.value = null
     }
 
@@ -324,37 +588,28 @@ class Container(private val app: Application) {
         return deleted
     }
 
-    // ---- keşif listesi ----
+    // ---- cihaz listesi ----
 
-    fun upsertDevice(device: Device) {
-        _devices.value = (_devices.value.filterNot { it.id == device.id } + device)
-            .sortedWith(compareByDescending<Device> { it.paired }.thenBy { it.name.lowercase() })
-    }
-
-    fun removeDevice(id: String) {
-        _devices.value = _devices.value.filterNot { it.id == id }
-    }
-
-    fun clearDevices() {
-        _devices.value = emptyList()
-    }
-
-    /** Eşleşmiş cihaz için sertifikaya sabitlenmiş istemci; değilse eşleşme adımı için serbest istemci. */
-    fun senderFor(device: Device): Sender {
-        val fp = device.fingerprint
-        val secret = device.secret
-        return if (device.paired && secret != null && Protocol.isFingerprint(fp ?: "")) {
-            Sender(Https.newClient(fp!!), device.host, device.port, secret)
-        } else {
-            Sender(Https.newPairingClient(), device.host, device.port, null)
-        }
-    }
+    /** Listeyi tablodan ve eşleşme kayıtlarından yeniden kurar; her iş parçacığından çağrılabilir. */
+    private fun refreshDevices() = _devices.update { table.list(peers.all()) { it in lostPairings } }
 
     // ---- gönderim durumu ----
+
+    /** Gönderimi başlatma hakkını alır; başka bir gönderim sürüyorsa false. */
+    fun beginUpload(): Boolean {
+        while (true) {
+            val current = _upload.value
+            if (current is UploadState.Running) return false
+            if (_upload.compareAndSet(current, UploadState.Running("", 0, 0, 0, 0))) return true
+        }
+    }
 
     fun setUpload(state: UploadState) {
         _upload.value = state
     }
+
+    /** Biten gönderimin sonucunu ekrandan kaldırır; süren gönderime dokunmaz. */
+    fun clearUpload() = _upload.update { if (it is UploadState.Running) it else UploadState.Idle }
 
     fun showMessage(text: String) {
         _message.value = text
@@ -368,25 +623,47 @@ class Container(private val app: Application) {
         _clipboard.value = null
     }
 
-    fun unpair(peer: Peer) {
-        peers.remove(peer.id)
-        _peersVersion.value += 1
-        _devices.value = _devices.value.map { d ->
-            if (d.id == peer.id) d.copy(paired = false, secret = null, fingerprint = null) else d
+    /** Yeni eşleşmeyi kaydeder. Takma ad korunur, "yeniden eşleş" durumu temizlenir. */
+    fun savePeer(peer: Peer): Peer {
+        val saved = peers.add(peer)
+        lostPairings.remove(peer.id)
+        refreshDevices()
+        monitorWake.trySend(Unit)
+        return saved
+    }
+
+    /** Bu ekranda onaylanmayan eşleşmeyi karşı cihazdan da siler. Bloke eder. */
+    fun revokePairing(deviceId: String, result: PairResult) = removeRemotely(result.peer, candidates(deviceId))
+
+    /** Eşleşmeyi iki tarafta da kaldırır; karşı cihaza ulaşılamazsa oradaki kayıt ilk bağlantıda anlaşılır. */
+    fun unpair(deviceId: String) {
+        val peer = peers.get(deviceId) ?: return
+        peers.remove(deviceId)
+        forget(deviceId)
+        appScope.launch(Dispatchers.IO) { removeRemotely(peer, candidates(deviceId)) }
+    }
+
+    private fun removeRemotely(peer: Peer, candidates: List<Endpoint>) {
+        val found = locator.locatePaired(peer, candidates) as? Located.Ready ?: return
+        runCatching {
+            val client = Https.newClient(peer.fingerprint, readTimeoutSec = 5, sockets = LanNetwork.socketsFor(app, found.at.host))
+            Sender(client, found.at.host, found.at.port, peer.secret).apply { unpair() }.close()
         }
+    }
+
+    private fun forget(id: String) {
+        lostPairings.remove(id)
+        prefs.edit().remove(KEY_ENDPOINT + id).apply()
+        refreshDevices()
     }
 
     /** Eşleşmiş cihaza kullanıcı adı verir (boş ad, cihazın kendi adına döner). */
     fun renamePeer(id: String, alias: String?): Peer? {
         val peer = peers.rename(id, alias) ?: return null
-        _peersVersion.value += 1
-        // Keşif listesindeki ad da hemen değişsin.
-        _devices.value = _devices.value.map { d -> if (d.id == id) d.copy(name = peer.displayName) else d }
+        refreshDevices()
         _message.value = strings.getString(R.string.renamed)
         return peer
     }
-
-    fun pairedPeers(): List<Peer> = peers.all()
 
     fun dismissPairRequest() {
         _pairRequest.value = null
@@ -394,18 +671,51 @@ class Container(private val app: Application) {
 
     // ---- elle eklenen adresler ----
 
-    fun staticAddresses(): List<String> = prefs.getStringSet(KEY_STATIC, emptySet()).orEmpty().sorted()
+    private val _staticAddresses = MutableStateFlow(prefs.getStringSet(KEY_STATIC, emptySet()).orEmpty().sorted())
+    val staticAddresses: StateFlow<List<String>> = _staticAddresses
 
+    /** Adresi kaydeder ve yoklar; yanıt gelmezse kullanıcıya söylenir. */
     fun addStaticAddress(address: String) {
-        val set = prefs.getStringSet(KEY_STATIC, emptySet()).orEmpty().toMutableSet()
-        set.add(address.trim())
-        prefs.edit().putStringSet(KEY_STATIC, set).apply()
+        saveStatic(_staticAddresses.value + address)
+        appScope.launch {
+            val answered = withContext(Dispatchers.IO) { probeStatic(address) }
+            if (!answered) showMessage(strings.getString(R.string.address_no_answer, address))
+        }
     }
 
-    fun removeStaticAddress(address: String) {
-        val set = prefs.getStringSet(KEY_STATIC, emptySet()).orEmpty().toMutableSet()
-        set.remove(address)
-        prefs.edit().putStringSet(KEY_STATIC, set).apply()
+    fun removeStaticAddress(address: String) = saveStatic(_staticAddresses.value - address)
+
+    private fun saveStatic(addresses: List<String>) {
+        val clean = addresses.distinct().sorted()
+        prefs.edit().putStringSet(KEY_STATIC, clean.toSet()).apply()
+        _staticAddresses.value = clean
+    }
+
+    private fun resolve(address: String): Endpoint? = runCatching {
+        Endpoint.parse(address)?.let { (host, port) -> Endpoint(InetAddress.getByName(host), port) }
+    }.getOrNull()
+
+    private fun staticEndpoints(): List<Endpoint> = _staticAddresses.value.mapNotNull(::resolve)
+
+    private fun probeStaticAddresses() = _staticAddresses.value.forEach(::probeStatic)
+
+    private fun probeStatic(address: String): Boolean {
+        val at = resolve(address) ?: return false
+        val info = locator.identify(at)?.takeIf { it.id != identity.id } ?: return false
+        table.seen(info.id, info.name, info.platform, listOf(at), viaMdns = false)
+        refreshDevices()
+        return true
+    }
+
+    // ---- önbellek ----
+
+    /** Uygulama yeni açıldı, süren gönderim olamaz. Çekilen fotoğraflar yeniden denenebilsin diye bir gün tutulur. */
+    private fun cleanCache() {
+        File(app.cacheDir, "send").listFiles()?.forEach { it.delete() }
+        val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+        for (dir in listOf("camera", "scans")) {
+            File(app.cacheDir, dir).listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+        }
     }
 
     /** Belge kitaplığına bir değişiklik yapıldığını bildirir. */
@@ -419,5 +729,16 @@ class Container(private val app: Application) {
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
         private const val KEY_BACKGROUND = "background_receive"
         private const val KEY_STATIC = "static_addresses"
+        private const val KEY_ENDPOINT = "endpoint_"
+
+        /** Ekran dönmesi ve ekranlar arası geçiş gibi kısa aralarda alıcı ve keşif açık kalır. */
+        private const val LINGER_MS = 15_000L
+
+        /** Dosya alınırken ekran kapalı olsa bile alıcının en fazla bu kadar açık kalması. */
+        private const val RECEIVE_WAIT_MS = 6 * 60 * 60 * 1000L
+        private const val MONITOR_PERIOD_MS = 25_000L
+        private const val MONITOR_MIN_GAP_MS = 1_000L
+        private const val INCOMING_CHECK_MS = 10_000L
+        private const val INCOMING_IDLE_MS = 90_000L
     }
 }

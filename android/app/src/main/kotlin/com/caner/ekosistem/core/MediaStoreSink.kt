@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -19,9 +20,28 @@ class MediaStoreSinkFactory(
     private val storageDir: File = Environment.getExternalStorageDirectory(),
 ) : ReceiveServer.SinkFactory {
     override fun create(name: String, mime: String, size: Long): ReceiveServer.Sink =
-        MediaStoreSink(resolver, name, mime)
+        try {
+            MediaStoreSink(resolver, name, storageMime(name, mime))
+        } catch (e: Exception) {
+            // Bazı türler (ör. çalma listesi) Müzik/Resimler'e kabul edilmez; dosya İndirilenler'e yazılır.
+            MediaStoreSink(resolver, name, BINARY)
+        }
 
     override fun freeBytes(): Long? = runCatching { StatFs(storageDir.path).availableBytes }.getOrNull()
+
+    /**
+     * MediaStore, dosya adının uzantısı türle uyuşmazsa ada kendi uzantısını ekler ("not.log" →
+     * "not.log.txt"). Bu yüzden tür uzantıdan bulunur; uzantı yoksa bildirilen tür kullanılır.
+     */
+    private fun storageMime(name: String, mime: String): String {
+        val extension = name.substringAfterLast('.', "").lowercase()
+        if (extension.isEmpty()) return mime.substringBefore(';').trim().ifEmpty { BINARY }
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: BINARY
+    }
+
+    private companion object {
+        const val BINARY = "application/octet-stream"
+    }
 }
 
 class MediaStoreSink(
@@ -29,6 +49,7 @@ class MediaStoreSink(
     name: String,
     mime: String,
 ) : ReceiveServer.Sink {
+    override val storedMime: String = mime
     private val uri: Uri
     private val out: OutputStream
     private var closed = false

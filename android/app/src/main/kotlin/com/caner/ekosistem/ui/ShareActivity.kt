@@ -4,8 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -54,25 +52,17 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.Container
-import com.caner.ekosistem.EkosistemApp
 import com.caner.ekosistem.R
 import com.caner.ekosistem.UploadState
 import com.caner.ekosistem.core.Device
-import com.caner.ekosistem.core.Discovery
 import com.caner.ekosistem.service.UploadService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Sistem "Paylaş" menüsünden gelen içerikleri bir cihaza gönderen ekran. */
-class ShareActivity : ComponentActivity() {
-    private val container get() = (application as EkosistemApp).container
-    private var discovery: Discovery? = null
-    private val main = Handler(Looper.getMainLooper())
-
-    override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(AppLocale.wrap(newBase))
-    }
-
+class ShareActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uris = extractUris(intent)
@@ -86,28 +76,12 @@ class ShareActivity : ComponentActivity() {
             return
         }
         enableEdgeToEdge()
-        setContent { EkosistemTheme { ShareScreen(container, uris, text, mime) { finish() } } }
-    }
-
-    override fun onStart() {
-        super.onStart()
-        val d = Discovery(
-            context = this,
-            identity = container.identity,
-            httpsPort = container.receivePort,
-            peers = container.peers,
-            onFound = { device -> main.post { container.upsertDevice(device) } },
-            onLost = { device -> main.post { container.removeDevice(device.id) } },
-            registerService = !container.backgroundReceiving(),
-        )
-        discovery = d
-        d.start()
-    }
-
-    override fun onStop() {
-        super.onStop()
-        discovery?.stop()
-        discovery = null
+        setContent {
+            EkosistemTheme {
+                ShareScreen(container, uris, text, mime) { finish() }
+                PairingDialogs(container)
+            }
+        }
     }
 
     private fun extractUris(intent: Intent): List<Uri> = when (intent.action) {
@@ -115,6 +89,13 @@ class ShareActivity : ComponentActivity() {
         Intent.ACTION_SEND_MULTIPLE ->
             IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
         else -> emptyList()
+    }.filterNot(::isPrivateFile)
+
+    /** Başka bir uygulama, bu uygulamanın kendi özel dosyalarını (kimlik, eşleşmeler) paylaştıramaz. */
+    private fun isPrivateFile(uri: Uri): Boolean {
+        if (uri.scheme != "file") return false
+        val path = runCatching { java.io.File(uri.path.orEmpty()).canonicalPath }.getOrNull() ?: return true
+        return path.startsWith(dataDir.canonicalPath)
     }
 }
 
@@ -164,13 +145,13 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
     }
 
     LaunchedEffect(Unit) {
-        names = uris.map { displayName(context, it) }
-        probeStaticAddresses(container)
+        // Başlıkta yalnız tek dosyanın adı görünür; sağlayıcı yavaş yanıt verebilir.
+        if (uris.size == 1) names = withContext(Dispatchers.IO) { listOf(displayName(context, uris.first())) }
     }
     LaunchedEffect(upload) {
         if (upload is UploadState.Done) {
             delay(1500)
-            container.setUpload(UploadState.Idle)
+            container.clearUpload()
             onFinish()
         }
     }
@@ -199,7 +180,7 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 actions = {
                     TextButton(onClick = { addingAddress = true }) { Text(stringResource(R.string.add_ip)) }
-                    TextButton(onClick = { scope.launch { probeStaticAddresses(container) } }) {
+                    TextButton(onClick = container::refreshNow) {
                         Text(stringResource(R.string.refresh))
                     }
                 },
@@ -210,7 +191,7 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
         Column(Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
             when (val state = upload) {
                 is UploadState.Running -> {
-                    val percent = if (state.totalSize > 0) (state.totalSent * 100 / state.totalSize).toInt() else 0
+                    val percent = percentOf(state.totalSent, state.totalSize)
                     val known = state.totalSize > 0
                     Column(Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -266,9 +247,9 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
                     Text(stringResource(R.string.send_failed, state.message), color = MaterialTheme.colorScheme.error)
                     Spacer(Modifier.height(12.dp))
                     Row {
-                        Button(onClick = { container.setUpload(UploadState.Idle) }) { Text(stringResource(R.string.retry)) }
+                        Button(onClick = { container.clearUpload() }) { Text(stringResource(R.string.retry)) }
                         Spacer(Modifier.width(8.dp))
-                        TextButton(onClick = onFinish) { Text(stringResource(R.string.close)) }
+                        TextButton(onClick = { container.clearUpload(); onFinish() }) { Text(stringResource(R.string.close)) }
                     }
                 }
 
@@ -277,7 +258,7 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
                 UploadState.Cancelled -> {
                     Text(stringResource(R.string.cancelled), style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(12.dp))
-                    TextButton(onClick = { container.setUpload(UploadState.Idle); onFinish() }) {
+                    TextButton(onClick = { container.clearUpload(); onFinish() }) {
                         Text(stringResource(R.string.close))
                     }
                 }
@@ -296,7 +277,7 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
                             ShareDeviceRow(
                                 device = device,
                                 onClick = {
-                                    if (device.paired) startUpload(device) else pairing = device
+                                    if (device.ready) startUpload(device) else pairing = device
                                 },
                             )
                         }
@@ -311,9 +292,8 @@ fun ShareScreen(container: Container, uris: List<Uri>, text: String?, mime: Stri
             container = container,
             device = device,
             onPaired = { paired ->
-                container.upsertDevice(paired)
-                startUpload(paired)
                 pairing = null
+                startUpload(paired)
             },
             onDismiss = { pairing = null },
         )
@@ -328,11 +308,7 @@ private fun ShareDeviceRow(device: Device, onClick: () -> Unit) {
     Button(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
             Text(device.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                "${platformLabel(device.platform)} · " +
-                    stringResource(if (device.paired) R.string.paired_badge else R.string.will_pair),
-                style = MaterialTheme.typography.bodySmall,
-            )
+            Text(deviceStatus(device), style = MaterialTheme.typography.bodySmall)
         }
     }
 }

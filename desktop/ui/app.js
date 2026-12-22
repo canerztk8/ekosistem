@@ -8,6 +8,8 @@ let devices = [];
 let selected = [];
 let sending = false;
 let sendingText = false;
+let pairingBusy = false;
+let refreshSeq = 0;
 let refreshTimer = null;
 let lang = 'en';
 
@@ -39,7 +41,12 @@ const STRINGS = {
     noDevices: 'No devices found yet. Open the app on the other device.',
     filesSelected: '{n} files selected', fileSelected: '1 file selected',
     pairCodeTitle: 'Pairing code', pairCodeText: 'Enter the six-digit code shown on {name}.',
-    pairVerifyText: 'Does this code match the one shown on {name}?\n\nCode: {code}\n\nContinue only if both codes are identical.',
+    pairWaitTitle: 'Compare the codes', pairWaitText: '{name} now shows a code. If it is identical to this one, accept it there.',
+    pairVerifyTitle: 'Was it the same code?', pairVerifyText: 'Finish only if {name} showed exactly this code.',
+    pairVerifyYes: 'Yes, same code', pairNotSaved: 'The codes differed, so the devices were not paired.',
+    pairAgain: 'Pair again', needsPairing: 'Pairing lost',
+    needsPairingHint: '{name} no longer recognizes this computer. Pair again to send files.',
+    foldersSkipped: 'Folders cannot be sent; only files were added.',
     pairCodeInvalid: 'Enter the six-digit code.', pairedWith: 'Paired with {name}',
     pairFailed: 'Pairing failed', unpairConfirm: 'Remove the pairing with {name}?',
     unpaired: 'Pairing removed', devicesListFailed: 'Could not list devices',
@@ -86,7 +93,12 @@ const STRINGS = {
     noDevices: 'Henüz cihaz bulunamadı. Karşı cihazda uygulamayı açın.',
     filesSelected: '{n} dosya seçildi', fileSelected: '1 dosya seçildi',
     pairCodeTitle: 'Eşleşme kodu', pairCodeText: '{name} ekranında görünen altı basamaklı kodu girin.',
-    pairVerifyText: 'Bu kod {name} ekranında görünenle aynı mı?\n\nKod: {code}\n\nYalnızca iki kod da aynıysa devam edin.',
+    pairWaitTitle: 'Kodları karşılaştırın', pairWaitText: '{name} şimdi bir kod gösteriyor. Bu kodla aynıysa orada onaylayın.',
+    pairVerifyTitle: 'Kod aynı mıydı?', pairVerifyText: 'Yalnızca {name} tam olarak bu kodu gösterdiyse tamamlayın.',
+    pairVerifyYes: 'Evet, aynı kod', pairNotSaved: 'Kodlar farklı olduğu için eşleşme yapılmadı.',
+    pairAgain: 'Yeniden eşleş', needsPairing: 'Eşleşme geçersiz',
+    needsPairingHint: '{name} bu bilgisayarı artık tanımıyor. Göndermek için yeniden eşleşin.',
+    foldersSkipped: 'Klasörler gönderilemez; yalnızca dosyalar eklendi.',
     pairCodeInvalid: 'Altı basamaklı kodu girin.', pairedWith: '{name} ile eşleşildi',
     pairFailed: 'Eşleşme başarısız', unpairConfirm: '{name} ile eşleşme kaldırılsın mı?',
     unpaired: 'Eşleşme kaldırıldı', devicesListFailed: 'Cihazlar listelenemedi',
@@ -232,8 +244,12 @@ document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () 
 
 // ---------- Device list ----------
 async function refresh() {
+  const seq = ++refreshSeq;
   try {
-    devices = await invoke('list_devices');
+    const list = await invoke('list_devices');
+    // Daha yeni bir istek varsa eski yanıt listeyi geri almasın.
+    if (seq !== refreshSeq) return;
+    devices = list;
     renderDevices();
   } catch (e) {
     toast(`${t('devicesListFailed')}: ${e}`, true);
@@ -246,51 +262,60 @@ function deviceCard(d, mode) {
   const info = document.createElement('div');
   info.className = 'info';
   const renamed = d.reportedName && d.reportedName !== d.name;
-  info.innerHTML = `<div class="name">${escapeHtml(d.name)}<span class="badge${d.paired ? ' ok' : ''}">${d.paired ? t('paired') : t('new')}</span></div>
+  const badge = d.needsPairing ? ['warn', t('needsPairing')] : d.paired ? ['ok', t('paired')] : ['', t('new')];
+  info.innerHTML = `<div class="name">${escapeHtml(d.name)}<span class="badge ${badge[0]}">${escapeHtml(badge[1])}</span></div>
     <div class="meta">${escapeHtml(platformLabel(d.platform))} · ${d.online ? t('online') : t('offline')}${d.addr ? ' · ' + escapeHtml(d.addr) : ''}${renamed ? ` · ${escapeHtml(d.reportedName)}` : ''}</div>`;
+  if (d.needsPairing) {
+    const hint = document.createElement('div');
+    hint.className = 'meta warn';
+    hint.textContent = t('needsPairingHint', { name: d.name });
+    info.appendChild(hint);
+  }
   el.appendChild(info);
 
-  if (mode === 'send') {
+  // Eşleşmemiş ya da karşı tarafın artık tanımadığı cihaza gönderilemez: tek yol eşleşmektir.
+  if (!d.paired || d.needsPairing) {
+    const btn = document.createElement('button');
+    btn.className = 'primary';
+    btn.textContent = d.paired ? t('pairAgain') : t('pair');
+    btn.disabled = pairingBusy;
+    btn.addEventListener('click', () => pair(d));
+    el.appendChild(btn);
+  } else if (mode === 'send') {
     const btn = document.createElement('button');
     btn.className = 'primary';
     btn.textContent = t('send');
-    btn.disabled = !d.paired || !d.online || selected.length === 0 || sending || sendingText;
+    // Çevrimdışı görünen cihaza da denenebilir: gönderirken adres yeniden aranır.
+    btn.disabled = selected.length === 0 || sending || sendingText;
     btn.addEventListener('click', () => send(d));
     el.appendChild(btn);
     // Dosya seçmeden de yazılan metin ya da bağlantı tek tıkla gider.
     const txt = document.createElement('button');
     txt.className = 'ghost';
     txt.textContent = t('sendText');
-    txt.disabled = !d.paired || !d.online || !hasText() || sending || sendingText;
+    txt.disabled = !hasText() || sending || sendingText;
     txt.addEventListener('click', () => sendText(d));
     el.appendChild(txt);
   } else {
-    if (d.paired) {
-      const btn = document.createElement('button');
-      btn.className = 'primary';
-      btn.textContent = t('send');
-      btn.disabled = !d.online || selected.length === 0 || sending;
-      btn.addEventListener('click', () => send(d));
-      el.appendChild(btn);
-      const ren = document.createElement('button');
-      ren.className = 'ghost';
-      ren.textContent = t('rename');
-      ren.disabled = sending;
-      ren.addEventListener('click', () => rename(d));
-      el.appendChild(ren);
-      const un = document.createElement('button');
-      un.className = 'danger';
-      un.textContent = t('unpair');
-      un.addEventListener('click', () => unpair(d));
-      el.appendChild(un);
-    } else {
-      const btn = document.createElement('button');
-      btn.className = 'primary';
-      btn.textContent = t('pair');
-      btn.disabled = !d.online;
-      btn.addEventListener('click', () => pair(d));
-      el.appendChild(btn);
-    }
+    const btn = document.createElement('button');
+    btn.className = 'primary';
+    btn.textContent = t('send');
+    btn.disabled = selected.length === 0 || sending;
+    btn.addEventListener('click', () => send(d));
+    el.appendChild(btn);
+    const ren = document.createElement('button');
+    ren.className = 'ghost';
+    ren.textContent = t('rename');
+    ren.disabled = sending;
+    ren.addEventListener('click', () => rename(d));
+    el.appendChild(ren);
+  }
+  if (mode !== 'send' && d.paired) {
+    const un = document.createElement('button');
+    un.className = 'danger';
+    un.textContent = t('unpair');
+    un.addEventListener('click', () => unpair(d));
+    el.appendChild(un);
   }
   return el;
 }
@@ -330,6 +355,12 @@ function renderSelected() {
   }
   renderDevices();
 }
+/** Klasörler ayıklanır; yoksa bütün gönderim "dosya değil" hatasıyla dururdu. */
+async function addDropped(paths) {
+  const files = await invoke('only_files', { paths });
+  if (files.length < paths.length) toast(t('foldersSkipped'), true);
+  addPaths(files);
+}
 async function pickFiles() {
   const paths = await invoke('choose_files');
   if (paths && paths.length) addPaths(paths);
@@ -337,10 +368,11 @@ async function pickFiles() {
 
 // ---------- Dialogs ----------
 /** Modal with a text field. `kind` 'pin' (six digits) or 'text'. Resolves to the value or null. */
-function askInput({ title, text, kind, value = '', placeholder = '', errorText = '' }) {
+function askInput({ title, text, kind, value = '', placeholder = '', errorText = '', error = '' }) {
   return new Promise((resolve) => {
     const modal = $('modal');
     const input = $('modal-input');
+    resetModal();
     $('modal-title').textContent = title;
     $('modal-text').textContent = text;
     input.value = value;
@@ -348,7 +380,7 @@ function askInput({ title, text, kind, value = '', placeholder = '', errorText =
     input.maxLength = kind === 'pin' ? 6 : 32;
     input.inputMode = kind === 'pin' ? 'numeric' : 'text';
     input.classList.toggle('pin', kind === 'pin');
-    $('modal-error').textContent = '';
+    $('modal-error').textContent = error;
     modal.classList.remove('hidden');
     input.focus();
     const done = (result) => {
@@ -372,6 +404,63 @@ function askInput({ title, text, kind, value = '', placeholder = '', errorText =
   });
 }
 
+function resetModal() {
+  $('modal-input').classList.remove('hidden');
+  $('modal-code').classList.add('hidden');
+  $('modal-actions').classList.remove('hidden');
+  $('modal-ok').textContent = t('ok');
+  $('modal-ok').className = 'primary';
+  $('modal-cancel').textContent = t('cancel');
+  $('modal-error').textContent = '';
+}
+
+/**
+ * Yes/no question inside the page. window.confirm must not be used: the Tauri dialog plugin
+ * replaces it with an async function, so `if (!confirm(...))` never stops anything.
+ */
+function askConfirm({ title, text, code = '', yes, danger = false }) {
+  return new Promise((resolve) => {
+    resetModal();
+    $('modal-title').textContent = title;
+    $('modal-text').textContent = text;
+    $('modal-input').classList.add('hidden');
+    $('modal-code').textContent = code;
+    $('modal-code').classList.toggle('hidden', !code);
+    $('modal-ok').textContent = yes;
+    $('modal-ok').className = danger ? 'primary destructive' : 'primary';
+    $('modal').classList.remove('hidden');
+    const done = (result) => {
+      closeModal();
+      document.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') done(false); };
+    document.addEventListener('keydown', onKey);
+    $('modal-ok').onclick = () => done(true);
+    $('modal-cancel').onclick = () => done(false);
+    // Yıkıcı işlemde Enter yanlışlıkla onaylamasın.
+    (danger ? $('modal-cancel') : $('modal-ok')).focus();
+  });
+}
+
+/** Shows a message without buttons while the other device is being waited for. */
+function showWaiting({ title, text, code }) {
+  resetModal();
+  $('modal-title').textContent = title;
+  $('modal-text').textContent = text;
+  $('modal-input').classList.add('hidden');
+  $('modal-code').textContent = code;
+  $('modal-code').classList.remove('hidden');
+  $('modal-actions').classList.add('hidden');
+  $('modal').classList.remove('hidden');
+}
+
+function closeModal() {
+  $('modal').classList.add('hidden');
+  $('modal-ok').onclick = null;
+  $('modal-cancel').onclick = null;
+}
+
 // ---------- Pairing ----------
 /** Six digits as two groups (`123 456`) so that they can be compared with the other screen. */
 function formatCode(code) {
@@ -380,28 +469,59 @@ function formatCode(code) {
 }
 
 async function pair(d) {
+  if (pairingBusy) return;
+  pairingBusy = true;
+  renderDevices();
   try {
     await invoke('start_pair', { deviceId: d.id });
-    const pin = await askInput({
-      title: t('pairCodeTitle'),
-      text: t('pairCodeText', { name: d.name }),
-      kind: 'pin',
-      errorText: t('pairCodeInvalid'),
-    });
-    if (!pin) return;
-    // İki ekranda da aynı olması gereken doğrulama kodu: kullanıcı onaylamadan eşleşme tamamlanmaz.
-    const code = await invoke('complete_pair', { deviceId: d.id, pin });
-    if (!confirm(t('pairVerifyText', { name: d.name, code: formatCode(code) }))) return;
+    let code = null;
+    let error = '';
+    while (!code) {
+      const pin = await askInput({
+        title: t('pairCodeTitle'),
+        text: t('pairCodeText', { name: d.name }),
+        kind: 'pin',
+        errorText: t('pairCodeInvalid'),
+        error,
+      });
+      if (!pin) return;
+      try {
+        code = formatCode(await invoke('complete_pair', { deviceId: d.id, pin }));
+      } catch (e) {
+        // Yanlış yazılan kod eşleşmeyi bitirmez; aynı pencerede düzeltilebilir.
+        error = String(e);
+      }
+    }
+    // Kod önce iki ekranda birden görünür; kullanıcı ancak bundan sonra karşılaştırabilir.
+    showWaiting({ title: t('pairWaitTitle'), text: t('pairWaitText', { name: d.name }), code });
     await invoke('confirm_pair', { deviceId: d.id });
-    toast(t('pairedWith', { name: d.name }));
+    const sameCode = await askConfirm({
+      title: t('pairVerifyTitle'),
+      text: t('pairVerifyText', { name: d.name }),
+      code,
+      yes: t('pairVerifyYes'),
+    });
+    await invoke('finish_pair', { deviceId: d.id, sameCode });
+    if (sameCode) toast(t('pairedWith', { name: d.name }));
+    else toast(t('pairNotSaved'), true);
   } catch (e) {
     toast(`${t('pairFailed')}: ${e}`, true);
+  } finally {
+    closeModal();
+    pairingBusy = false;
+    renderDevices();
+    refresh();
   }
-  refresh();
 }
 
 async function unpair(d) {
-  if (!confirm(t('unpairConfirm', { name: d.name }))) return;
+  const sure = await askConfirm({
+    title: t('unpair'),
+    text: t('unpairConfirm', { name: d.name }),
+    yes: t('unpair'),
+    danger: true,
+  });
+  if (!sure) return;
   try {
     await invoke('unpair', { deviceId: d.id });
     toast(t('unpaired'));
@@ -441,6 +561,7 @@ function showProgress(state, target, message = '') {
   progress.state = state;
   progress.target = target;
   progress.message = message;
+  progress.needsPairing = false;
   if (state === 'sending') {
     progress.pct = 0;
     progress.detail = t('preparing');
@@ -495,8 +616,14 @@ function renderProgress() {
     const retry = document.createElement('button');
     retry.className = 'primary';
     retry.textContent = t('tryAgain');
-    retry.disabled = !target || !target.online;
-    retry.addEventListener('click', () => send(target));
+    if (progress.needsPairing) {
+      retry.textContent = t('pairAgain');
+      retry.disabled = pairingBusy;
+      retry.addEventListener('click', () => { showProgress('idle', null); pair(target); });
+    } else {
+      retry.disabled = !selected.length;
+      retry.addEventListener('click', () => send(target));
+    }
     actions.append(retry, dismissButton());
   }
 }
@@ -557,12 +684,13 @@ function onSendDone(e) {
   clearTimeout(progress.hideTimer);
   const target = progress.target;
   if (e.payload.ok) {
-    const count = selected.length;
+    // Gönderim sürerken eklenen dosyalar seçimde kalır.
+    const sent = e.payload.paths || [];
+    const count = sent.length;
     progress.state = 'sent';
     progress.pct = 100;
     progress.detail = count === 1 ? t('sentOne') : t('sentMany', { n: count });
-    selected = [];
-    renderSelected();
+    selected = selected.filter((p) => !sent.includes(p));
     scheduleHide(5000);
   } else if (e.payload.cancelled) {
     progress.state = 'cancelled';
@@ -570,9 +698,10 @@ function onSendDone(e) {
   } else {
     progress.state = 'error';
     progress.message = e.payload.message || '';
+    progress.needsPairing = !!e.payload.needsPairing;
   }
   renderProgress();
-  renderDevices();
+  renderSelected();
 }
 
 // ---------- Text and links ----------
@@ -697,7 +826,7 @@ async function main() {
   await listen('tauri://drag-leave', () => drop.classList.remove('over'));
   await listen('tauri://drag-drop', (e) => {
     drop.classList.remove('over');
-    addPaths(e.payload.paths || []);
+    addDropped(e.payload.paths || []);
   });
 
   $('settings-form').addEventListener('submit', async (ev) => {
@@ -753,6 +882,13 @@ async function main() {
   });
   await listen('send-progress', (e) => onSendProgress(e.payload));
   await listen('send-done', (e) => onSendDone(e));
+  // Pencere gönderim sürerken kapatılıp açıldıysa gösterge kaldığı yerden devam eder.
+  const running = await invoke('current_send');
+  if (running) {
+    sending = true;
+    showProgress('sending', { id: running.deviceId, name: running.name });
+    if (running.totalSize) onSendProgress(running);
+  }
   // Gezgin'den (sağ tık menüsü, "Gönder") ya da tepsi menüsünden gelen dosyalar seçime eklenir.
   // Dinleyici kaydedildikten sonra açılışta bekletilenler alınır; ikisi aynı dosyayı verirse
   // addPaths tekrarı atar.

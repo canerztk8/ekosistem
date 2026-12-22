@@ -3,25 +3,20 @@ package com.caner.ekosistem.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.nsd.NsdManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.EkosistemApp
+import com.caner.ekosistem.Notices
 import com.caner.ekosistem.R
-import com.caner.ekosistem.core.Discovery
-import com.caner.ekosistem.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,21 +27,19 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * "Arka planda al" açıkken telefonu hep erişilebilir tutan ön plan servisi: alıcıyı çalışır tutar,
- * mDNS kaydıyla bilgisayarın telefonu bulmasını sağlar ve dosya gelirken cihazın uyumasını engeller.
+ * "Arka planda al" açıkken telefonu hep erişilebilir tutan ön plan servisi: alıcıyı (ve onunla birlikte
+ * mDNS kaydını) çalışır tutar ve dosya gelirken cihazın uyumasını engeller.
  *
  * Boştayken hiçbir zamanlayıcı ya da uyanıklık kiliti tutulmaz; yalnızca dinleyen bir soket ve sistemin
- * mDNS yanıtlayıcısı vardır. Kalıcı bildirim "Ekosistem dinliyor" der. Ekran açıkken de çalışabilir;
- * o zaman alıcıyı ana ekran, kilitleri dosya başına [ReceiveService] yönetir.
+ * mDNS yanıtlayıcısı vardır. Kalıcı bildirim "Ekosistem dinliyor" der. Alıcı uygulama genelinde tektir
+ * ([com.caner.ekosistem.Container]); ekran da servis de çalışırken aynı alıcı kullanılır.
  */
 class ListenService : Service() {
     private val container get() = (application as EkosistemApp).container
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val watching = AtomicBoolean(false)
-    private var registration: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    private val locks by lazy { TransferLocks(this, "listen") }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -63,10 +56,13 @@ class ListenService : Service() {
         try {
             startForegroundCompat(getString(text))
         } catch (e: Exception) {
-            // Telefon ön plan servisine izin vermedi: ayar kapatılır, nedeni ana ekran açılınca gösterilir.
             Log.w(TAG, "arka planda dinleme başlatılamadı", e)
-            container.setBackgroundReceiving(false)
-            container.showMessage(getString(R.string.bg_service_failed))
+            // Ekran açıkken bile izin verilmiyorsa ayar kapatılır ve nedeni gösterilir. Arka plandan yeniden
+            // başlatma ise geçici olarak engellenebilir: ayar kalır, uygulama açılınca servis yeniden başlar.
+            if (container.screenVisible) {
+                container.setBackgroundReceiving(false)
+                container.showMessage(getString(R.string.bg_service_failed))
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -77,7 +73,6 @@ class ListenService : Service() {
             return START_NOT_STICKY
         }
         acquireMulticastLock()
-        if (registration == null) registration = Discovery.registerNsd(this, container.identity, container.receivePort)
         watchTransfers()
         return START_STICKY
     }
@@ -85,13 +80,10 @@ class ListenService : Service() {
     override fun onDestroy() {
         running = false
         scope.cancel()
-        releaseLocks()
+        locks.release()
         multicastLock?.let { if (it.isHeld) runCatching { it.release() } }
         multicastLock = null
-        Discovery.unregisterNsd(this, registration)
-        registration = null
-        // Ekran açıkken alıcıyı ana ekran yönetir; kapalıyken onu burada tutan bu servisti.
-        if (!container.screenVisible) container.stopReceiver()
+        container.listenServiceStopped()
         super.onDestroy()
     }
 
@@ -104,12 +96,12 @@ class ListenService : Service() {
         scope.launch {
             while (true) {
                 container.incoming.first { it != null }
-                acquireLocks()
+                locks.acquire()
                 updateNotification(R.string.notif_receiving)
                 container.incoming.first { it == null }
                 delay(IDLE_MS)
                 if (container.incoming.value == null) {
-                    releaseLocks()
+                    locks.release()
                     updateNotification(R.string.notif_listening)
                 }
             }
@@ -131,31 +123,6 @@ class ListenService : Service() {
             }
     }
 
-    private fun acquireLocks() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Ekosistem:listen").apply {
-                setReferenceCounted(false)
-                acquire(WAKELOCK_MAX_MS)
-            }
-        }
-        if (wifiLock == null) {
-            wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Ekosistem:listen")
-                ?.apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-        }
-    }
-
-    private fun releaseLocks() {
-        wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
-        wifiLock?.let { if (it.isHeld) runCatching { it.release() } }
-        wakeLock = null
-        wifiLock = null
-    }
-
     private fun startForegroundCompat(text: String) {
         val notification = notification(text).build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -173,33 +140,21 @@ class ListenService : Service() {
     }
 
     private fun notification(text: String): NotificationCompat.Builder = NotificationCompat.Builder(this, CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle("Ekosistem")
         .setContentText(text)
-        .setContentIntent(
-            PendingIntent.getActivity(
-                this,
-                0,
-                Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            ),
-        )
+        .setContentIntent(Notices.openApp(this))
         .setOngoing(true)
         .setAutoCancel(false)
         .setOnlyAlertOnce(true)
 
-    private fun updateNotification(text: Int) {
-        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return
-        NotificationManagerCompat.from(this).notify(NOTIF_ID, notification(getString(text)).build())
-    }
+    private fun updateNotification(text: Int) = Notices.post(this, NOTIF_ID, notification(getString(text)).build())
 
     companion object {
         private const val TAG = "Ekosistem.Listen"
         const val CHANNEL_ID = "listen"
         const val NOTIF_ID = 3
         private const val IDLE_MS = 10_000L
-        /** Doze'u yalnızca aktarım süresince engelle; unutulmuş kilide karşı 2 saat üst sınır. */
-        private const val WAKELOCK_MAX_MS = 2 * 60 * 60 * 1000L
 
         /** Servis çalışıyor mu; dosya gelince uyanıklık kilitlerini kim tutacak buna göre seçilir. */
         @Volatile

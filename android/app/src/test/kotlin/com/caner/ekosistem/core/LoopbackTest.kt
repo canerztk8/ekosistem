@@ -175,9 +175,10 @@ class LoopbackTest {
         val server = ReceiveServer.start(phone, PeerStore.load(File(dir, "peers")), DirSinkFactory(File(dir, "inbox")), Recorder())
         try {
             val sender = Sender(Https.newPairingClient(), loopback, server.listeningPort, null)
-            repeat(ReceiveServer.MAX_PENDING_PAIRS) { sender.pairStart(pc) }
-            val fourth = assertThrows(SenderException::class.java) { sender.pairStart(pc) }
-            assertEquals(429, fourth.status)
+            repeat(ReceiveServer.MAX_PAIR_STARTS_PER_IP) { sender.pairStart(pc) }
+            val blocked = assertThrows(SenderException::class.java) { sender.pairStart(pc) }
+            assertEquals(429, blocked.status)
+            assertEquals(SendError.TOO_MANY_REQUESTS, blocked.kind)
             // Geçersiz ad reddedilir.
             val nameless = Identity(pc.id, "", pc.cert, pc.key)
             val bad = assertThrows(SenderException::class.java) { sender.pairStart(nameless) }

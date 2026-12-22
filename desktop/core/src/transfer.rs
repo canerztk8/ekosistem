@@ -38,6 +38,13 @@ impl CancelFlag {
         self.0.load(Ordering::Relaxed)
     }
 
+    /// İptal edilene dek bekler; `select!` ile süren isteği kesmek için kullanılır.
+    pub async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     /// İptal edildiyse hata döner.
     pub fn check(&self) -> anyhow::Result<()> {
         if self.is_cancelled() {

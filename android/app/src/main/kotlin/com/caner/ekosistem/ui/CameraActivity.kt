@@ -8,13 +8,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -111,11 +108,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.caner.ekosistem.AppLocale
 import com.caner.ekosistem.Container
-import com.caner.ekosistem.EkosistemApp
 import com.caner.ekosistem.R
-import com.caner.ekosistem.core.Discovery
+import com.caner.ekosistem.UploadState
+import com.caner.ekosistem.core.Device
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.items
@@ -151,14 +147,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Uygulama içi kamera: fotoğraf (çek → onayla → gönder) ya da belge tarama akışı. */
-class CameraActivity : ComponentActivity() {
-    private val container get() = (application as EkosistemApp).container
-    private var discovery: Discovery? = null
-    private val main = Handler(Looper.getMainLooper())
-
-    override fun attachBaseContext(newBase: Context) {
-        super.attachBaseContext(AppLocale.wrap(newBase))
-    }
+class CameraActivity : BaseActivity() {
+    private var hasPermission by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -167,37 +157,18 @@ class CameraActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val mode = if (intent.getStringExtra(EXTRA_MODE) == MODE_SCAN) CameraMode.SCAN else CameraMode.PHOTO
         setContent {
-            var hasPermission by remember {
-                mutableStateOf(
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED,
-                )
-            }
             val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { hasPermission = it }
             EkosistemTheme {
                 CameraFlow(container, mode, hasPermission, { request.launch(Manifest.permission.CAMERA) }) { finish() }
+                PairingDialogs(container)
             }
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        val d = Discovery(
-            context = this,
-            identity = container.identity,
-            httpsPort = container.receivePort,
-            peers = container.peers,
-            onFound = { device -> main.post { container.upsertDevice(device) } },
-            onLost = { device -> main.post { container.removeDevice(device.id) } },
-            registerService = !container.backgroundReceiving(),
-        )
-        discovery = d
-        d.start()
-    }
-
-    override fun onStop() {
-        super.onStop()
-        discovery?.stop()
-        discovery = null
+    /** İzin telefonun ayarlarından da verilebilir; geri dönünce yeniden okunur. */
+    override fun onResume() {
+        super.onResume()
+        hasPermission = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     }
 
     companion object {
@@ -242,12 +213,19 @@ fun CameraFlow(
     }
 
     BackHandler {
+        // Kaydetme sürerken geri tuşu yok sayılır: yarıda kesilen belge ve sayfaları kaybolurdu.
+        if (busy && step == Step.Review) return@BackHandler
         when (val s = step) {
-            is Step.PhotoConfirm -> {
+            is Step.PhotoConfirm -> if (container.upload.value is UploadState.Running) {
+                // Fotoğraf gönderiliyor; dosya silinmez, gönderim arka planda sürer.
+                onFinish()
+            } else {
                 s.file.delete()
                 step = Step.Capture
             }
-            is Step.Edit, Step.Review -> step = Step.Capture
+            is Step.Edit -> step = Step.Capture
+            // Kaydedilen belgenin sayfaları boşalır; çekime dönmek yerine çıkılır.
+            Step.Review -> if (pages.isEmpty()) onFinish() else step = Step.Capture
             Step.Capture -> {
                 discardPages()
                 onFinish()
@@ -302,6 +280,7 @@ fun CameraFlow(
                     onFinish()
                 },
                 onSaved = onFinish,
+                onBusy = { busy = it },
             )
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
@@ -725,8 +704,7 @@ private fun PhotoConfirmScreen(container: Container, file: File, onRetake: () ->
                             onClick = {
                                 val target = singlePairedDevice(devices)
                                 if (target != null) {
-                                    sending = true
-                                    sendFile(context, target, file, file.name, "image/jpeg", deleteAfter = true)
+                                    sending = sendFile(context, target, file, file.name, "image/jpeg", deleteAfter = true)
                                 } else {
                                     picking = true
                                 }
@@ -743,8 +721,7 @@ private fun PhotoConfirmScreen(container: Container, file: File, onRetake: () ->
             container,
             onPicked = { device ->
                 picking = false
-                sending = true
-                sendFile(context, device, file, file.name, "image/jpeg", deleteAfter = true)
+                sending = sendFile(context, device, file, file.name, "image/jpeg", deleteAfter = true)
             },
             onDismiss = { picking = false },
         )
@@ -1078,6 +1055,7 @@ private fun ScanReviewScreen(
     onEdit: (Int) -> Unit,
     onDiscard: () -> Unit,
     onSaved: () -> Unit,
+    onBusy: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1090,11 +1068,16 @@ private fun ScanReviewScreen(
     var savedDoc by remember { mutableStateOf<ScanDocument?>(null) }
     var deleting by remember { mutableStateOf<Int?>(null) }
 
+    /** Belge zaten kaydedildi; gönderim başlamazsa kitaplıktan yeniden denenebilir. */
+    fun sendTo(target: Device, doc: ScanDocument) {
+        sending = sendFile(context, target, container.scans.pdfFile(doc.id), container.scans.fileNameFor(doc.title), "application/pdf", deleteAfter = false)
+        if (!sending) onSaved()
+    }
+
     fun send(doc: ScanDocument) {
         val target = singlePairedDevice(devices)
         if (target != null) {
-            sending = true
-            sendFile(context, target, container.scans.pdfFile(doc.id), container.scans.fileNameFor(doc.title), "application/pdf", deleteAfter = false)
+            sendTo(target, doc)
         } else {
             savedDoc = doc
             picking = true
@@ -1103,6 +1086,7 @@ private fun ScanReviewScreen(
 
     fun save(send: Boolean) {
         saving = true
+        onBusy(true)
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1112,6 +1096,7 @@ private fun ScanReviewScreen(
                 }
             }
             saving = false
+            onBusy(false)
             result.fold(
                 onSuccess = { doc ->
                     container.bumpScans()
@@ -1211,8 +1196,7 @@ private fun ScanReviewScreen(
                 container,
                 onPicked = { device ->
                     picking = false
-                    sending = true
-                    sendFile(context, device, container.scans.pdfFile(doc.id), container.scans.fileNameFor(doc.title), "application/pdf", deleteAfter = false)
+                    sendTo(device, doc)
                 },
                 onDismiss = {
                     picking = false
